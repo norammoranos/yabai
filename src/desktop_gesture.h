@@ -3,7 +3,7 @@
 #include <stdbool.h>
 #include <math.h>
 enum desktop_gesture_action { DESKTOP_GESTURE_NONE, DESKTOP_GESTURE_MOVE_BEGIN, DESKTOP_GESTURE_MOVE,
-                              DESKTOP_GESTURE_MOVE_END, DESKTOP_GESTURE_OVERVIEW_OPEN, DESKTOP_GESTURE_OVERVIEW_CLOSE };
+                              DESKTOP_GESTURE_MOVE_END };
 struct desktop_gesture_state { int fingers; bool moving, fired, blocked; float x, y; };
 // A changed finger count or a released Option ends a move. It cannot re-arm
 // until all contacts lift: an ordinary workspace swipe never becomes a drag.
@@ -27,10 +27,8 @@ static enum desktop_gesture_action desktop_gesture_update(struct desktop_gesture
     }
     if (s->moving) return DESKTOP_GESTURE_MOVE;
     if (fingers != s->fingers) { s->blocked = true; return DESKTOP_GESTURE_NONE; }
-    if (fingers == 4 && !option && !s->fired && fabsf(y-s->y) > .14f && fabsf(y-s->y) > fabsf(x-s->x)*1.25f) {
-        s->fired = true;
-        return y > s->y ? DESKTOP_GESTURE_OVERVIEW_OPEN : DESKTOP_GESTURE_OVERVIEW_CLOSE;
-    }
+    // Three-finger horizontal Spaces and four-finger Mission Control belong
+    // entirely to macOS. This state machine only recognizes Option+three drag.
     return DESKTOP_GESTURE_NONE;
 }
 #endif
