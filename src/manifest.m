@@ -93,5 +93,7 @@
 #include "display_manager.c"
 #include "space_manager.c"
 #include "window_manager.c"
+static bool desktop_controls_suppress_dock_gesture(CGEventRef event);
 #include "mouse_handler.c"
+#include "desktop_controls.m"
 #include "yabai.c"
