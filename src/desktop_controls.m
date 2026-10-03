@@ -76,10 +76,14 @@ static void dc_space_number(NSInteger number, BOOL move, BOOL send)
 {
     dispatch_async(dc_queue, ^{ @autoreleasepool {
         NSArray *spaces = dc_request(@[@"query", @"--spaces"]);
-        NSString *label = [NSString stringWithFormat:@"desktop-%ld", (long)number];
-        NSDictionary *target = nil;
-        for (NSDictionary *space in spaces) if ([space[@"label"] isEqual:label]) target = space;
-        if (!target) return; // Never silently substitute a fullscreen or unrelated Space.
+        NSNumber *display=dc_cursor_display();NSMutableArray *local=[NSMutableArray array];
+        for(NSDictionary *space in spaces)
+            if([space[@"display"] isEqual:display]&&![space[@"is-native-fullscreen"] boolValue])[local addObject:space];
+        [local sortUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b){return [a[@"index"] compare:b[@"index"]];}];
+        if(number<1||number>(NSInteger)local.count)return;
+        // Same local-slot contract as the previous profile: Caps+1 selects
+        // the first Space of the cursor display, not a different monitor.
+        NSDictionary *target=local[number-1];
         NSString *index = [target[@"index"] stringValue];
         if (move) dc_request(@[@"window", @"--space", index]);
         if (!send) dc_request(@[@"space", @"--focus", index]);
