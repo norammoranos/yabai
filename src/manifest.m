@@ -77,6 +77,9 @@
 #include "window_manager.h"
 #include "mouse_handler.h"
 
+static void desktop_controls_edge_update(uint32_t wid, CGPoint point);
+static void desktop_controls_edge_cancel(void);
+
 #include "sa.m"
 #include "mission_control.c"
 #include "event_loop.c"

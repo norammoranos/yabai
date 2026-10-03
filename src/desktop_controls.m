@@ -12,9 +12,11 @@ static NSSearchField *dc_search;
 static NSArray *dc_spaces, *dc_windows;
 static NSMutableDictionary *dc_images;
 static BOOL dc_loading, dc_enabled, dc_dragging;
+static NSStatusItem *dc_status;
 static CFMachPortRef dc_key_tap;
 static BOOL dc_caps, dc_caps_used, dc_consumed[128];
 static double dc_caps_time;
+static void dc_open_overview(void);
 
 static id dc_request(NSArray *args)
 {
@@ -113,6 +115,7 @@ static void dc_launch_action(NSString *name)
 - (void)selectWindow:(NSButton *)sender;
 - (void)selectSpace:(NSButton *)sender;
 - (void)closeOverview:(id)sender;
+- (void)toggleOverview:(id)sender;
 - (void)controlTextDidChange:(NSNotification *)notification;
 @end
 static YabaiDesktopControls *dc_target;
@@ -189,6 +192,7 @@ static void dc_close_overview(void)
 
 @implementation YabaiDesktopControls
 - (void)closeOverview:(id)sender { (void)sender; dc_close_overview(); }
+- (void)toggleOverview:(id)sender { (void)sender; if(dc_panel)dc_close_overview();else dc_open_overview(); }
 - (void)selectSpace:(NSButton *)sender { NSString *target=[NSString stringWithFormat:@"%ld",(long)sender.tag]; dc_close_overview(); dc_command(@[@"space",@"--focus",target]); }
 - (void)selectWindow:(NSButton *)sender {
     NSString *wid=[NSString stringWithFormat:@"%ld",(long)sender.tag];
@@ -267,6 +271,12 @@ static BOOL dc_key_action(CGKeyCode key, CGEventFlags flags)
     if(key==3 && shift) { dc_launch_action(@"finder");return YES; }
     if(key==46 && shift) { dc_launch_action(@"music");return YES; }
     if(key==5 && shift) { dc_launch_action(@"messenger");return YES; }
+    if(key==5) {
+        if(option) { dc_command(@[@"window",@"--toggle",@"float"]);dc_command(@[@"window",@"--toggle",@"float"]); }
+        else dc_command(@[@"window",@"--stack",@"next"]);
+        return YES;
+    }
+    if(key==15) { dc_command(@[@"space",@"--rotate",@"90"]);return YES; }
     if(key==37 && shift) { dc_launch_action(@"lock");return YES; }
     if(key==17 && shift) { dc_launch_action(@"theme-next");return YES; }
     if(key==11 && control) { dc_launch_action(@"wallpaper-next");return YES; }
@@ -360,6 +370,13 @@ static int dc_mt_frame(void *device,void *fingers,int count,double timestamp,int
 
 static void dc_multitouch_begin(void)
 {
+    if(dc_mt_devices) {
+        for(CFIndex i=0;i<MIN(CFArrayGetCount(dc_mt_devices),32);i++) {
+            void *device=(void *)CFArrayGetValueAtIndex(dc_mt_devices,i);
+            dc_mt_stop(device);dc_mt_unregister(device,dc_mt_frame);
+        }
+        CFRelease(dc_mt_devices);dc_mt_devices=NULL;
+    }
     dc_mt_lib=dlopen("/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport",RTLD_LAZY);
     if(!dc_mt_lib)return;
     CFArrayRef (*create)(void)=dlsym(dc_mt_lib,"MTDeviceCreateList");
@@ -385,10 +402,63 @@ static void desktop_controls_begin(void)
     CFRunLoopSourceRef source=CFMachPortCreateRunLoopSource(NULL,dc_key_tap,0);
     CFRunLoopAddSource(CFRunLoopGetMain(),source,kCFRunLoopCommonModes);CFRelease(source);
     dc_enabled=YES;dc_multitouch_begin();
+    [[[NSWorkspace sharedWorkspace] notificationCenter] addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+        (void)note; memset(dc_gesture,0,sizeof(dc_gesture)); dc_caps=NO;dc_multitouch_begin();
+    }];
+    dc_status=[[[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength] retain];
+    dc_status.button.title=@"▦";dc_status.button.toolTip=@"yabai — управление окнами";
+    NSMenu *menu=[[[NSMenu alloc] initWithTitle:@"yabai"] autorelease];
+    NSMenuItem *overview=[[[NSMenuItem alloc] initWithTitle:@"Обзор столов" action:@selector(toggleOverview:) keyEquivalent:@""] autorelease];
+    overview.target=dc_target;[menu addItem:overview];
+    NSMenuItem *quit=[[[NSMenuItem alloc] initWithTitle:@"Завершить yabai" action:@selector(terminate:) keyEquivalent:@""] autorelease];
+    quit.target=NSApp;[menu addItem:quit];dc_status.menu=menu;
     fprintf(stderr,"yabai: desktop controls ready (Caps, overview, Option+3)\n");
 }
 
 static bool desktop_controls_suppress_dock_gesture(CGEventRef event)
 {
     return dc_enabled && (dc_dragging || (CGEventGetFlags(event)&kCGEventFlagMaskAlternate));
+}
+
+static NSUInteger dc_edge_generation;
+static uint32_t dc_edge_window;
+static int dc_edge_side;
+static bool dc_edge_fired;
+
+static void desktop_controls_edge_cancel(void)
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ++dc_edge_generation;dc_edge_window=0;dc_edge_side=0;dc_edge_fired=false;
+    });
+}
+
+static void desktop_controls_edge_update(uint32_t wid, CGPoint point)
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if(!dc_enabled) return;
+        CGDirectDisplayID display=0;uint32_t count=0;
+        if(CGGetDisplaysWithPoint(point,1,&display,&count)!=kCGErrorSuccess||!count)return;
+        CGRect bounds=CGDisplayBounds(display);
+        int side=point.x<=CGRectGetMinX(bounds)+12?-1:point.x>=CGRectGetMaxX(bounds)-12?1:0;
+        if(!side) {++dc_edge_generation;dc_edge_side=0;dc_edge_window=0;dc_edge_fired=false;return;}
+        if(dc_edge_window==wid&&dc_edge_side==side) return;
+        dc_edge_window=wid;dc_edge_side=side;dc_edge_fired=false;
+        NSUInteger generation=++dc_edge_generation;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            if(generation!=dc_edge_generation||dc_edge_fired||(!dc_dragging&&!CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,kCGMouseButtonLeft)))return;
+            dc_edge_fired=true;
+            dispatch_async(dc_queue, ^{ @autoreleasepool {
+                NSNumber *cursor=dc_cursor_display();
+                NSArray *spaces=dc_request(@[@"query",@"--spaces"]);NSMutableArray *local=[NSMutableArray array];NSInteger active=-1;
+                for(NSDictionary *space in spaces) if([space[@"display"] isEqual:cursor]&&![space[@"is-native-fullscreen"] boolValue]) {
+                    if([space[@"is-visible"] boolValue])active=local.count;[local addObject:space];
+                }
+                NSInteger destination=active+side;
+                if(active<0||destination<0||destination>=(NSInteger)local.count)return;
+                NSString *target=[local[destination][@"index"] stringValue];
+                dc_request(@[@"window",[NSString stringWithFormat:@"%u",wid],@"--space",target]);
+                dc_request(@[@"space",@"--focus",target]);
+            } });
+        });
+    });
 }
