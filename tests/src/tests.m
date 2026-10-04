@@ -5,8 +5,19 @@ unsigned int __src_osax_loader_len;
 
 #include <Cocoa/Cocoa.h>
 static int test_key_posts, test_dispatches;
+static bool test_dispatch_inline;
+static NSMutableArray *test_desktop_requests;
+static NSArray *test_desktop_displays;
+static NSDictionary *test_desktop_window;
+static id test_desktop_request(NSArray *args)
+{
+    [test_desktop_requests addObject:args];
+    if ([args isEqual:@[@"query", @"--displays"]]) return test_desktop_displays;
+    if ([args isEqual:@[@"query", @"--windows", @"--window"]]) return test_desktop_window;
+    return nil;
+}
 static void test_record_key_post(CGEventTapLocation tap, CGEventRef event) { (void)tap; (void)event; ++test_key_posts; }
-static void test_record_dispatch(dispatch_queue_t queue, dispatch_block_t block) { (void)queue; (void)block; ++test_dispatches; }
+static void test_record_dispatch(dispatch_queue_t queue, dispatch_block_t block) { (void)queue; ++test_dispatches; if (test_dispatch_inline) block(); }
 #define CGEventPost test_record_key_post
 #define dispatch_async test_record_dispatch
 #include "../../src/manifest.m"
@@ -31,7 +42,10 @@ typedef TEST_SIG(function);
     TEST_ENTRY(minimum_nested_layout_is_stable)                 \
     TEST_ENTRY(minimum_manual_stack_survives_unfold)             \
     TEST_ENTRY(caps_alone_never_sends_escape)                    \
-    TEST_ENTRY(caps_scroll_opens_overview_once)
+    TEST_ENTRY(caps_scroll_opens_overview_once)                  \
+    TEST_ENTRY(caps_option_tab_cycles_displays)                  \
+    TEST_ENTRY(legacy_window_keys_reach_ipc)                     \
+    TEST_ENTRY(resize_grows_the_selected_child)
 
 static struct {
     char *name;

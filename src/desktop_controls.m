@@ -17,6 +17,9 @@ static void dc_open_overview(void);
 
 static id dc_request(NSArray *args)
 {
+#ifdef TESTS
+    return test_desktop_request(args);
+#else
     NSTask *task = [[NSTask alloc] init];
     NSPipe *pipe = [NSPipe pipe];
     task.launchPath = dc_binary;
@@ -32,6 +35,7 @@ static id dc_request(NSArray *args)
         [task release];
         return result;
     } @catch (NSException *exception) { (void)exception; [task release]; return nil; }
+#endif
 }
 
 static void dc_command(NSArray *args)
@@ -98,6 +102,38 @@ static void dc_space_number(NSInteger number, BOOL move, BOOL send)
     } });
 }
 
+static void dc_display_cycle(BOOL backward)
+{
+    dispatch_async(dc_queue, ^{ @autoreleasepool {
+        NSArray *displays = [dc_request(@[@"query", @"--displays"])
+            sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [a[@"index"] compare:b[@"index"]];
+            }];
+        if (displays.count < 2) return;
+        for (NSUInteger i = 0; i < displays.count; ++i) {
+            if (![displays[i][@"has-focus"] boolValue]) continue;
+            NSUInteger next = (i + (backward ? displays.count - 1 : 1)) % displays.count;
+            dc_request(@[@"display", @"--focus", [displays[next][@"index"] stringValue]]);
+            return;
+        }
+    } });
+}
+
+static void dc_resize_selected(BOOL grow)
+{
+    dispatch_async(dc_queue, ^{ @autoreleasepool {
+        NSDictionary *window = dc_request(@[@"query", @"--windows", @"--window"]);
+        NSString *wid = [window[@"id"] stringValue], *child = window[@"split-child"];
+        BOOL first = [child isEqual:@"first_child"], second = [child isEqual:@"second_child"];
+        NSString *split = window[@"split-type"];
+        if (!wid || (!first && !second) ||
+            (![split isEqual:@"vertical"] && ![split isEqual:@"horizontal"])) return;
+        // yabai ratios describe the first branch. Grow must also work when
+        // the selected window is in the second branch of its parent split.
+        dc_request(@[@"window", wid, @"--ratio", grow == first ? @"rel:0.05" : @"rel:-0.05"]);
+    } });
+}
+
 static void dc_launch_action(NSString *name)
 {
     dispatch_async(dc_queue, ^{ @autoreleasepool {
@@ -153,8 +189,11 @@ static BOOL dc_key_action(CGKeyCode key, CGEventFlags flags)
     BOOL shift=flags&kCGEventFlagMaskShift,option=flags&kCGEventFlagMaskAlternate,control=flags&kCGEventFlagMaskControl;
     static const CGKeyCode digits[]={18,19,20,21,23,22,26,28,25};
     for(int i=0;i<9;i++) if(key==digits[i]) { dc_space_number(i+1,shift,shift&&option);return YES; }
-    if(key==48) { dc_space_step(shift);return YES; }
+    if(key==48) { if(option)dc_display_cycle(shift);else dc_space_step(shift);return YES; }
     if(key==31 && control) { dc_open_overview();return YES; }
+    if(key==31) { dc_command(@[@"window",@"--toggle",@"float"]);return YES; }
+    if(key==38) { dc_command(@[@"window",@"--toggle",@"split"]);return YES; }
+    if(key==24||key==27) { dc_resize_selected(key==24);return YES; }
     if(key==36) { dc_launch_action(shift?@"browser":@"terminal");return YES; }
     if(key==3 && shift) { dc_launch_action(@"finder");return YES; }
     if(key==46 && shift) { dc_launch_action(@"music");return YES; }
@@ -184,7 +223,7 @@ static BOOL dc_key_action(CGKeyCode key, CGEventFlags flags)
     if(key==33||key==30) { dc_command(@[@"window",@"--focus",key==33?@"stack.prev":@"stack.next"]);return YES; }
     if(key==123||key==124||key==125||key==126) {
         NSString *direction=key==123?@"west":key==124?@"east":key==125?@"south":@"north";
-        if(control&&shift) { dc_command(@[@"window",@"--display",direction]);dc_command(@[@"display",@"--focus",direction]); }
+        if(shift&&(control||option)) { dc_command(@[@"window",@"--display",direction]);dc_command(@[@"display",@"--focus",direction]); }
         else dc_command(@[control?@"display":@"window",shift?@"--swap":@"--focus",direction]);return YES;
     }
     return NO;
