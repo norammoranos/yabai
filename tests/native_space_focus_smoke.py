@@ -13,6 +13,7 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--binary', default=str(Path.home() / '.local/bin/yabai'))
 parser.add_argument('--all-displays', action='store_true', help='Check every ordinary desktop on each connected display.')
+parser.add_argument('--expect-layout', help='Required ordinary Space counts in display index order, e.g. 3,3,3 or 9. Refuse a partial topology before switching.')
 args = parser.parse_args()
 
 
@@ -46,6 +47,19 @@ def select(target):
 
 
 initial = spaces()
+displays = json.loads(subprocess.check_output([args.binary, '-m', 'query', '--displays'], timeout=3))
+counts = [sum(s['display'] == d['index'] and not s['is-native-fullscreen'] for s in initial)
+          for d in sorted(displays, key=lambda d: d['index'])]
+layout = ','.join(map(str, counts))
+if args.expect_layout:
+    try:
+        expected = [int(n) for n in args.expect_layout.split(',')]
+        if any(n < 1 for n in expected): raise ValueError
+    except ValueError:
+        parser.error('--expect-layout requires positive comma-separated counts')
+    if counts != expected:
+        raise SystemExit(f'FAIL layout expected={args.expect_layout} actual={layout} (ordinary Spaces per display)')
+print(f'Topology: ordinary Spaces per display={layout}', flush=True)
 baseline = next(s for s in initial if s['has-focus'])
 if args.all_displays and any(s['is-visible'] and s['is-native-fullscreen'] for s in initial):
     raise SystemExit('Leave fullscreen on every display first; this backend cannot restore fullscreen Spaces.')
