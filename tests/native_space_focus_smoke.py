@@ -26,6 +26,14 @@ def select(target):
                             capture_output=True, text=True, timeout=2)
     live = spaces()
     actual = next(s for s in live if s['has-focus'])
+    # Display focus is delivered asynchronously by macOS. In particular an
+    # already visible empty desktop has no Space transition to wait on, so the
+    # query's cached has-focus notification may trail IPC completion by ~100ms.
+    deadline = time.monotonic() + .5
+    while not result.returncode and actual['id'] != target['id'] and time.monotonic() < deadline:
+        time.sleep(.01)
+        live = spaces()
+        actual = next(s for s in live if s['has-focus'])
     elapsed = time.monotonic() - started
     if result.returncode or actual['id'] != target['id']:
         raise RuntimeError(f"FAIL target={target['index']} actual={actual['index']}: " + result.stdout.strip() + result.stderr.strip())
