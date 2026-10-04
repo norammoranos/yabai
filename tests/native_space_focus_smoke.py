@@ -12,6 +12,7 @@ import time
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--binary', default=str(Path.home() / '.local/bin/yabai'))
+parser.add_argument('--all-displays', action='store_true', help='Check every ordinary desktop on each connected display.')
 args = parser.parse_args()
 
 
@@ -28,8 +29,8 @@ def select(target):
     elapsed = time.monotonic() - started
     if result.returncode or actual['id'] != target['id']:
         raise RuntimeError(f"FAIL target={target['index']} actual={actual['index']}: " + result.stdout.strip() + result.stderr.strip())
-    for original in initial:
-        if original['display'] != baseline['display']:
+    for original in before:
+        if original['display'] != target['display']:
             current = next(s for s in live if s['id'] == original['id'])
             if current['is-visible'] != original['is-visible']:
                 raise RuntimeError('FAIL: another display changed its visible Space')
@@ -38,17 +39,25 @@ def select(target):
 
 initial = spaces()
 baseline = next(s for s in initial if s['has-focus'])
+if args.all_displays and any(s['is-visible'] and s['is-native-fullscreen'] for s in initial):
+    raise SystemExit('Leave fullscreen on every display first; this backend cannot restore fullscreen Spaces.')
 local = sorted((s for s in initial if s['display'] == baseline['display'] and not s['is-native-fullscreen']), key=lambda s: s['index'])
 if baseline['is-native-fullscreen'] or len(local) < 2:
     raise SystemExit('Requires an ordinary desktop and another desktop on its display.')
-targets = [local[0], local[-1]]
+targets = sorted((s for s in initial if not s['is-native-fullscreen']), key=lambda s: s['index']) if args.all_displays else [local[0], local[-1]]
 empty = next((s for s in local if not s['windows']), None)
-if empty:
+if empty and not args.all_displays:
     targets.append(empty)
 try:
     for target in targets:
-        if next(s for s in spaces() if s['has-focus'])['id'] != target['id']:
+        before = spaces()
+        if next(s for s in before if s['has-focus'])['id'] != target['id']:
             select(target)
 finally:
-    if next(s for s in spaces() if s['has-focus'])['id'] != baseline['id']:
-        select(baseline)
+    # Restore every display, then the original active display. Preserve a
+    # fullscreen baseline on other displays by rejecting that topology up front.
+    restore = [s for s in initial if s['is-visible']] + [baseline] if args.all_displays else [baseline]
+    for target in restore:
+        before = spaces()
+        if next(s for s in before if s['has-focus'])['id'] != target['id']:
+            select(target)

@@ -940,6 +940,10 @@ static int space_manager_native_desktop_number(uint64_t sid)
 
 static enum space_op_error space_manager_focus_space_using_keyboard(uint32_t did, uint64_t sid)
 {
+    if (display_space_id(did) == sid) {
+        display_manager_focus_display(did, sid);
+        return SPACE_OP_ERROR_SUCCESS;
+    }
     int number = space_manager_native_desktop_number(sid);
     if (number < 1 || number > 9) return SPACE_OP_ERROR_INVALID_TYPE;
     // Read the actual enabled macOS shortcut; preserve user-customized keys.
@@ -955,20 +959,34 @@ static enum space_op_error space_manager_focus_space_using_keyboard(uint32_t did
     if (!available) return SPACE_OP_ERROR_NATIVE_SHORTCUT;
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     if (!source) return SPACE_OP_ERROR_FOCUS_FAILED;
-    for (int down = 1; down >= 0; --down) {
-        CGEventRef event = CGEventCreateKeyboardEvent(source, key, down);
-        if (!event) { CFRelease(source); return SPACE_OP_ERROR_FOCUS_FAILED; }
-        CGEventSetFlags(event, flags);
-        // Bypass our Caps handler while the physical Caps key is held.
-        CGEventSetIntegerValueField(event, kCGEventSourceUserData, 0x59414241);
-        CGEventPost(kCGHIDEventTap, event);
-        CFRelease(event);
-    }
+    CGEventRef down = CGEventCreateKeyboardEvent(source, key, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, key, false);
     CFRelease(source);
+    if (!down || !up) {
+        if (down) CFRelease(down);
+        if (up) CFRelease(up);
+        return SPACE_OP_ERROR_FOCUS_FAILED;
+    }
+    uint32_t previous_did = display_manager_active_display_id();
+    uint64_t previous_sid = display_space_id(previous_did);
+    display_manager_focus_display(did, display_space_id(did));
+    CGEventRef events[] = { down, up };
+    for (int i = 0; i < 2; ++i) {
+        CGEventSetFlags(events[i], flags);
+        // Bypass our Caps handler while the physical Caps key is held.
+        CGEventSetIntegerValueField(events[i], kCGEventSourceUserData, 0x59414241);
+        CGEventPost(kCGHIDEventTap, events[i]);
+        CFRelease(events[i]);
+    }
     // This runs on the IPC worker. Dock completes the native transition while
     // the main event tap remains responsive; never return a false success.
     for (int wait = 0; display_space_id(did) != sid && wait < 150; ++wait) usleep(10000);
-    return display_space_id(did) == sid ? SPACE_OP_ERROR_SUCCESS : SPACE_OP_ERROR_FOCUS_FAILED;
+    if (display_space_id(did) == sid) {
+        display_manager_focus_display(did, sid);
+        return SPACE_OP_ERROR_SUCCESS;
+    }
+    if (previous_did != did) display_manager_focus_display(previous_did, previous_sid);
+    return SPACE_OP_ERROR_FOCUS_FAILED;
 }
 
 #pragma clang diagnostic push

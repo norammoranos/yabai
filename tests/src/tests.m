@@ -3,6 +3,12 @@ unsigned int __src_osax_payload_len;
 unsigned char __src_osax_loader[1];
 unsigned int __src_osax_loader_len;
 
+#include <Cocoa/Cocoa.h>
+static int test_key_posts, test_dispatches;
+static void test_record_key_post(CGEventTapLocation tap, CGEventRef event) { (void)tap; (void)event; ++test_key_posts; }
+static void test_record_dispatch(dispatch_queue_t queue, dispatch_block_t block) { (void)queue; (void)block; ++test_dispatches; }
+#define CGEventPost test_record_key_post
+#define dispatch_async test_record_dispatch
 #include "../../src/manifest.m"
 
 #define TEST_SIG(name) bool test_##name(void)
@@ -13,6 +19,7 @@ typedef TEST_SIG(function);
 
 #include "area.c"
 #include "minimum_layout.c"
+#include "desktop_input.c"
 
 #define TEST_ENTRY(name) { #name, test_##name },
 #define TEST_LIST                                              \
@@ -22,7 +29,9 @@ typedef TEST_SIG(function);
     TEST_ENTRY(minimum_changes_split_before_stacking)           \
     TEST_ENTRY(minimum_stack_unfold_preserves_tree)              \
     TEST_ENTRY(minimum_nested_layout_is_stable)                 \
-    TEST_ENTRY(minimum_manual_stack_survives_unfold)
+    TEST_ENTRY(minimum_manual_stack_survives_unfold)             \
+    TEST_ENTRY(caps_alone_never_sends_escape)                    \
+    TEST_ENTRY(caps_scroll_opens_overview_once)
 
 static struct {
     char *name;

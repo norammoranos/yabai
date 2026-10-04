@@ -12,8 +12,7 @@ static void dc_multitouch_stop(void);
 static void dc_move_cancel(void);
 static NSStatusItem *dc_status;
 static CFMachPortRef dc_key_tap;
-static BOOL dc_caps, dc_caps_used, dc_consumed[128];
-static double dc_caps_time;
+static BOOL dc_caps, dc_caps_scroll_sent, dc_consumed[128];
 static void dc_open_overview(void);
 
 static id dc_request(NSArray *args)
@@ -40,12 +39,17 @@ static void dc_command(NSArray *args)
     dispatch_async(dc_queue, ^{ @autoreleasepool { dc_request(args); } });
 }
 
-static NSNumber *dc_cursor_display(void)
+static CGPoint dc_cursor_point(void)
+{
+    CGEventRef event = CGEventCreate(NULL);
+    CGPoint point = CGEventGetLocation(event); CFRelease(event);
+    return point;
+}
+
+static NSNumber *dc_cursor_display_at(CGPoint point)
 {
     // yabai indices are stable only within a queried snapshot, unlike CG IDs.
     NSArray *displays = dc_request(@[@"query", @"--displays"]);
-    CGEventRef event = CGEventCreate(NULL);
-    CGPoint point = CGEventGetLocation(event); CFRelease(event);
     for (NSDictionary *display in displays) {
         NSDictionary *f = display[@"frame"];
         if (CGRectContainsPoint(CGRectMake([f[@"x"] doubleValue], [f[@"y"] doubleValue],
@@ -54,18 +58,24 @@ static NSNumber *dc_cursor_display(void)
     return nil;
 }
 
+static NSArray *dc_local_spaces(NSArray *spaces, NSNumber *display)
+{
+    NSMutableArray *local = [NSMutableArray array];
+    for (NSDictionary *space in spaces)
+        if ([space[@"display"] isEqual:display] && ![space[@"is-native-fullscreen"] boolValue]) [local addObject:space];
+    [local sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"index"] compare:b[@"index"]]; }];
+    return local;
+}
+
 static void dc_space_step(BOOL backward)
 {
+    CGPoint point = dc_cursor_point();
     dispatch_async(dc_queue, ^{ @autoreleasepool {
-        NSNumber *display = dc_cursor_display();
-        NSArray *spaces = dc_request(@[@"query", @"--spaces"]);
-        NSMutableArray *local = [NSMutableArray array]; NSInteger active = -1;
-        for (NSDictionary *space in spaces) {
-            if ([space[@"display"] isEqual:display] && ![space[@"is-native-fullscreen"] boolValue]) {
-                if ([space[@"is-visible"] boolValue]) active = local.count;
-                [local addObject:space];
-            }
-        }
+        NSNumber *display = dc_cursor_display_at(point);
+        NSArray *local = dc_local_spaces(dc_request(@[@"query", @"--spaces"]), display);
+        NSInteger active = -1;
+        for (NSInteger i = 0; i < (NSInteger)local.count; ++i)
+            if ([local[i][@"is-visible"] boolValue]) active = i;
         if (active < 0 || local.count < 2) return;
         NSInteger target = (active + (backward ? -1 : 1) + local.count) % local.count;
         dc_request(@[@"space", @"--focus", [local[target][@"index"] stringValue]]);
@@ -74,12 +84,10 @@ static void dc_space_step(BOOL backward)
 
 static void dc_space_number(NSInteger number, BOOL move, BOOL send)
 {
+    CGPoint point = dc_cursor_point();
     dispatch_async(dc_queue, ^{ @autoreleasepool {
         NSArray *spaces = dc_request(@[@"query", @"--spaces"]);
-        NSNumber *display=dc_cursor_display();NSMutableArray *local=[NSMutableArray array];
-        for(NSDictionary *space in spaces)
-            if([space[@"display"] isEqual:display]&&![space[@"is-native-fullscreen"] boolValue])[local addObject:space];
-        [local sortUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b){return [a[@"index"] compare:b[@"index"]];}];
+        NSArray *local = dc_local_spaces(spaces, dc_cursor_display_at(point));
         if(number<1||number>(NSInteger)local.count)return;
         // Same local-slot contract as the previous profile: Caps+1 selects
         // the first Space of the cursor display, not a different monitor.
@@ -107,7 +115,7 @@ static void dc_launch_action(NSString *name)
 }
 
 // Mission Control owns the overview, wallpapers, snapshots and animation.
-// Native four-finger gestures are configured in macOS; we never intercept them.
+// Ordinary overview gestures are configured in macOS; we never intercept them.
 static void dc_open_overview(void)
 {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -186,24 +194,29 @@ static CGEventRef dc_keyboard(CGEventTapProxy proxy, CGEventType type, CGEventRe
 {
     (void)proxy;(void)context;
     if(type==kCGEventTapDisabledByTimeout||type==kCGEventTapDisabledByUserInput) {
-        dc_caps=NO;dc_caps_used=YES; memset(dc_consumed,0,sizeof(dc_consumed)); CGEventTapEnable(dc_key_tap,true);return event;
+        dc_caps=NO;dc_caps_scroll_sent=NO; memset(dc_consumed,0,sizeof(dc_consumed)); CGEventTapEnable(dc_key_tap,true);return event;
     }
     if(CGEventGetIntegerValueField(event,kCGEventSourceUserData)==0x59414241) return event;
+    if(type==kCGEventScrollWheel) {
+        double delta=CGEventGetDoubleValueField(event,kCGScrollWheelEventPointDeltaAxis1);
+        if(delta==0)delta=CGEventGetIntegerValueField(event,kCGScrollWheelEventDeltaAxis1);
+        if(dc_caps && delta<0) {
+            if(!dc_caps_scroll_sent){dc_caps_scroll_sent=YES;dc_open_overview();}
+            return NULL;
+        }
+        return event;
+    }
     CGKeyCode key=(CGKeyCode)CGEventGetIntegerValueField(event,kCGKeyboardEventKeycode);
     if(key==79) { // Caps is remapped to F18 by the owned profile, preserving physical modifiers.
         if(type==kCGEventKeyDown) {
-            if(!dc_caps) {dc_caps=YES;dc_caps_used=NO;dc_caps_time=CFAbsoluteTimeGetCurrent();}
+            if(!dc_caps) {dc_caps=YES;dc_caps_scroll_sent=NO;}
         } else if(type==kCGEventKeyUp) {
-            if(dc_caps&&!dc_caps_used&&CFAbsoluteTimeGetCurrent()-dc_caps_time<.35) {
-                for(int down=1;down>=0;--down) { CGEventRef esc=CGEventCreateKeyboardEvent(NULL,53,down);CGEventSetIntegerValueField(esc,kCGEventSourceUserData,0x59414241);CGEventPost(kCGHIDEventTap,esc);CFRelease(esc); }
-            }
             dc_caps=NO;
         }
         return NULL;
     }
     if(type==kCGEventKeyUp&&key<128&&dc_consumed[key]) {dc_consumed[key]=NO;return NULL;}
     if(type==kCGEventKeyDown&&dc_caps) {
-        dc_caps_used=YES;
         if(dc_key_action(key,CGEventGetFlags(event))) {if(key<128)dc_consumed[key]=YES;return NULL;}
     }
     return event;
@@ -261,7 +274,7 @@ static void dc_move_cancel(void)
         CGEventRef event=CGEventCreate(NULL);CGPoint point=CGEventGetLocation(event);CFRelease(event);
         dc_move_event(kCGEventLeftMouseUp,point);dc_dragging=NO;
     }
-    memset(dc_gesture,0,sizeof(dc_gesture));dc_caps=NO;
+    memset(dc_gesture,0,sizeof(dc_gesture));dc_caps=NO;dc_caps_scroll_sent=NO;
 }
 
 static void dc_multitouch_stop(void)
@@ -298,7 +311,7 @@ static void desktop_controls_begin(void)
     dc_binary=[[NSString stringWithUTF8String:path] copy];dc_queue=dispatch_queue_create("yabai.desktop-controls",DISPATCH_QUEUE_SERIAL);
     dc_target=[[YabaiDesktopControls alloc] init];
     dc_key_tap=CGEventTapCreate(kCGHIDEventTap,kCGHeadInsertEventTap,kCGEventTapOptionDefault,
-                             CGEventMaskBit(kCGEventKeyDown)|CGEventMaskBit(kCGEventKeyUp),dc_keyboard,NULL);
+                             CGEventMaskBit(kCGEventKeyDown)|CGEventMaskBit(kCGEventKeyUp)|CGEventMaskBit(kCGEventScrollWheel),dc_keyboard,NULL);
     if(!dc_key_tap) {fprintf(stderr,"yabai: Caps controls event tap unavailable\n");return;}
     CFRunLoopSourceRef source=CFMachPortCreateRunLoopSource(NULL,dc_key_tap,0);
     CFRunLoopAddSource(CFRunLoopGetMain(),source,kCFRunLoopCommonModes);CFRelease(source);
@@ -356,7 +369,7 @@ static void desktop_controls_edge_update(uint32_t wid, CGPoint point)
             if(generation!=__atomic_load_n(&dc_edge_generation,__ATOMIC_RELAXED)||dc_edge_fired||(!dc_dragging&&!CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,kCGMouseButtonLeft)))return;
             dc_edge_fired=true;
             dispatch_async(dc_queue, ^{ @autoreleasepool {
-                NSNumber *cursor=dc_cursor_display();
+                NSNumber *cursor=dc_cursor_display_at(dc_cursor_point());
                 NSArray *spaces=dc_request(@[@"query",@"--spaces"]);NSMutableArray *local=[NSMutableArray array];NSInteger active=-1;
                 for(NSDictionary *space in spaces) if([space[@"display"] isEqual:cursor]&&![space[@"is-native-fullscreen"] boolValue]) {
                     if([space[@"is-visible"] boolValue])active=local.count;[local addObject:space];
