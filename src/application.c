@@ -128,6 +128,7 @@ struct application *application_create(struct process *process)
     memset(application, 0, sizeof(struct application));
 
     application->ref = AXUIElementCreateApplication(process->pid);
+    if (application->ref) AXUIElementSetMessagingTimeout(application->ref, 0.25);
     application->psn = process->psn;
     application->pid = process->pid;
     application->name = process->name;

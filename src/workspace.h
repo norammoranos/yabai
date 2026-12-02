@@ -9,6 +9,14 @@
     SUPPORT_MACOS_VERSION(monterey, 12) \
     SUPPORT_MACOS_VERSION(bigsur,   11)
 
+static long _workspace_macos_major;
+static long _workspace_macos_minor;
+
+static inline bool workspace_macos_version_at_least(long major, long minor)
+{
+    return _workspace_macos_major > major || (_workspace_macos_major == major && _workspace_macos_minor >= minor);
+}
+
 #define SUPPORT_MACOS_VERSION(name, major_version) \
 static bool _workspace_is_macos_version_##name; \
 static inline bool workspace_is_macos_##name(void) \

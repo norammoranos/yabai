@@ -107,6 +107,7 @@ struct window
     float opacity;
     int layer;
     char *scratchpad;
+    uint64_t last_focused_time;
 };
 
 enum window_flag
@@ -170,6 +171,7 @@ bool window_is_undersized(struct window *window);
 bool window_is_fullscreen(struct window *window);
 bool window_is_real(struct window *window);
 bool window_is_standard(struct window *window);
+int window_ordering_state(uint32_t wid);
 bool window_level_is_standard(struct window *window);
 bool window_is_unknown(struct window *window);
 bool window_observe(struct window *window);

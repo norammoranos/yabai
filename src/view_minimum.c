@@ -76,7 +76,9 @@ static struct minimum_choices *minimum_choices_build(struct view *view, struct w
                         buf_del(choices->items, i);
                     }
                 }
-                buf_push(choices->items, candidate);
+                if (buf_len(choices->items) < 32) {
+                    buf_push(choices->items, candidate);
+                }
             }
         }
     }
@@ -99,7 +101,15 @@ static void minimum_split_areas(struct view *view, struct window_node *node,
     float amin = split == SPLIT_Y ? a.width : a.height;
     float bmin = split == SPLIT_Y ? b.width : b.height;
     float first = floorf(extent * window_node_get_ratio(node) + 0.0001f);
-    first = fmaxf(ceilf(amin), fminf(first, floorf(extent - bmin)));
+    float lo = ceilf(amin);
+    float hi = floorf(extent - bmin);
+    if (lo <= hi) {
+        first = fmaxf(lo, fminf(first, hi));
+    } else if (amin + bmin <= extent) {
+        first = fmaxf(amin, fminf(first, extent - bmin));
+    } else {
+        first = fmaxf(0.0f, fminf(first, fmaxf(0.0f, extent)));
+    }
     node->left->area = node->right->area = node->area;
     if (split == SPLIT_Y) {
         node->left->area.w = first;

@@ -7,6 +7,7 @@ extern struct window_manager g_window_manager;
 #define INSERT_FEEDBACK_RADIUS 9
 void insert_feedback_show(struct window_node *node)
 {
+    if (!g_connection) return;
     CFTypeRef frame_region;
     CGRect frame = {{node->area.x, node->area.y},{node->area.w, node->area.h}};
     CGSNewRegionWithRect(&frame, &frame_region);
@@ -41,7 +42,7 @@ void insert_feedback_show(struct window_node *node)
         SLSReenableUpdate(g_connection);
         SLSOrderWindow(g_connection, node->feedback_window.id, 1, node->window_order[0]);
         table_add(&g_window_manager.insert_feedback, &node->window_order[0], node);
-        if (!workspace_is_macos_sequoia() && !workspace_is_macos_tahoe()) {
+        if (!workspace_macos_version_at_least(15, 0)) {
             update_window_notifications();
         }
     }
@@ -104,16 +105,20 @@ void insert_feedback_show(struct window_node *node)
 
 void insert_feedback_destroy(struct window_node *node)
 {
+    // Tree mutations must not leave the mouse state referencing freed nodes.
+    if (g_mouse_state.feedback_node == node) g_mouse_state.feedback_node = NULL;
     if (node->feedback_window.id) {
         table_remove(&g_window_manager.insert_feedback, &node->window_order[0]);
 
-        if (!workspace_is_macos_sequoia() && !workspace_is_macos_tahoe()) {
-            update_window_notifications();
-        }
+        if (g_connection) {
+            if (!workspace_macos_version_at_least(15, 0)) {
+                update_window_notifications();
+            }
 
-        SLSOrderWindow(g_connection, node->feedback_window.id, 0, 0);
-        CGContextRelease(node->feedback_window.context);
-        SLSReleaseWindow(g_connection, node->feedback_window.id);
+            SLSOrderWindow(g_connection, node->feedback_window.id, 0, 0);
+            if (node->feedback_window.context) CGContextRelease(node->feedback_window.context);
+            SLSReleaseWindow(g_connection, node->feedback_window.id);
+        }
         memset(&node->feedback_window, 0, sizeof(struct feedback_window));
     }
 }
@@ -697,12 +702,21 @@ struct window_node *view_remove_window_node(struct view *view, struct window *wi
                       ? parent->parent
                       : view->root;
 
+    bool transfer_mouse_feedback = (g_mouse_state.feedback_node == child);
     if (child->insert_dir) {
-        parent->feedback_window = child->feedback_window;
-        parent->insert_dir      = child->insert_dir;
-        parent->split           = child->split;
-        parent->child           = child->child;
+        uint32_t insert_dir           = child->insert_dir;
+        enum window_node_split split  = child->split;
+        enum window_node_child cchild = child->child;
+        insert_feedback_destroy(child);
+        parent->insert_dir = insert_dir;
+        parent->split      = split;
+        parent->child      = cchild;
         insert_feedback_show(parent);
+        if (transfer_mouse_feedback) {
+            g_mouse_state.feedback_node = parent;
+        }
+    } else {
+        insert_feedback_destroy(child);
     }
 
     if (window_node_is_intermediate(child) && !window_node_is_leaf(child)) {
@@ -898,7 +912,7 @@ void view_serialize(FILE *rsp, struct view *view, uint64_t flags)
     if (flags & SPACE_PROPERTY_UUID) {
         if (did_output) fprintf(rsp, ",\n");
 
-        char *uuid = ts_cfstring_copy(view->uuid);
+        char *uuid = view->uuid ? ts_cfstring_copy(view->uuid) : NULL;
         fprintf(rsp, "\t\"uuid\":\"%s\"", uuid ? uuid : "<unknown>");
         did_output = true;
     }

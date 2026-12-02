@@ -16,19 +16,13 @@ volatile uint64_t __last_cmd_tab_time;
 static void update_window_notifications(void)
 {
     int window_count = 0;
-    uint32_t window_list[1024] = {0};
+    uint32_t *window_list = ts_alloc_list(uint32_t, g_window_manager.window.count);
 
-    if (workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
-        // NOTE(asmvik): Subscribe to all windows because of window_destroyed (and ordered) notifications
-        table_for (struct window *window, g_window_manager.window, {
-            window_list[window_count++] = window->id;
-        })
-    } else {
-        // NOTE(asmvik): Subscribe to windows that have a feedback_border because of window_ordered notifications
-        table_for (struct window_node *node, g_window_manager.insert_feedback, {
-            window_list[window_count++] = node->window_order[0];
-        })
-    }
+    // Every tracked window can be ordered out without an AX destroy/minimize
+    // event. Subscribe independent of the macOS marketing version.
+    table_for (struct window *window, g_window_manager.window, {
+        window_list[window_count++] = window->id;
+    })
 
     SLSRequestNotificationsForWindows(g_connection, window_list, window_count);
 }
@@ -52,6 +46,7 @@ static void window_did_receive_focus(struct window_manager *wm, struct mouse_sta
 
     wm->focused_window_id = window->id;
     wm->focused_window_psn = window->application->psn;
+    window->last_focused_time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     ms->ffm_window_id = 0;
 
     struct view *view = window_manager_find_managed_window(&g_window_manager, window);
@@ -242,9 +237,7 @@ static EVENT_HANDLER(APPLICATION_LAUNCHED)
         view_clear_flag(view, VIEW_IS_DIRTY);
     }
 
-    if (workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
-        update_window_notifications();
-    }
+    update_window_notifications();
 }
 
 static EVENT_HANDLER(APPLICATION_TERMINATED)
@@ -336,9 +329,7 @@ static EVENT_HANDLER(APPLICATION_TERMINATED)
         view_clear_flag(view, VIEW_IS_DIRTY);
     }
 
-    if (workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
-        update_window_notifications();
-    }
+    update_window_notifications();
 
 out:
     process_destroy(process);
@@ -391,6 +382,8 @@ static EVENT_HANDLER(APPLICATION_FRONT_SWITCHED)
             break;
         }
     }
+
+    dock_follow_application_front_switched(application);
 
     uint32_t application_focused_window_id = application_focused_window(application);
     if (!application_focused_window_id) {
@@ -595,9 +588,7 @@ static EVENT_HANDLER(WINDOW_CREATED)
         event_signal_push(SIGNAL_WINDOW_CREATED, window);
     }
 
-    if (workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
-        update_window_notifications();
-    }
+    update_window_notifications();
 }
 
 static EVENT_HANDLER(WINDOW_DESTROYED)
@@ -628,9 +619,7 @@ static EVENT_HANDLER(WINDOW_DESTROYED)
     window_unobserve(window);
     window_destroy(window);
 
-    if (workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
-        update_window_notifications();
-    }
+    update_window_notifications();
 }
 
 static EVENT_HANDLER(WINDOW_FOCUSED)
@@ -945,6 +934,11 @@ static EVENT_HANDLER(SLS_WINDOW_ORDERED)
 {
     uint32_t wid = (uint64_t)(intptr_t) context;
     debug("%s: %d\n", __FUNCTION__, wid);
+    struct window *window = window_manager_find_window(&g_window_manager, wid);
+    if (window) {
+        int ordered = window_manager_reconcile_window_visibility(&g_space_manager, &g_window_manager, window);
+        if (ordered == 0 && g_mouse_state.ffm_window_id == wid) g_mouse_state.ffm_window_id = 0;
+    }
     struct window_node *node = table_find(&g_window_manager.insert_feedback, &wid);
     if (node) SLSOrderWindow(g_connection, node->feedback_window.id, 1, node->window_order[0]);
 }
@@ -1026,6 +1020,39 @@ static EVENT_HANDLER(SPACE_CHANGED)
     }
 
     event_signal_push(SIGNAL_SPACE_CHANGED, NULL);
+}
+
+static EVENT_HANDLER(SPACE_FOCUS_SETTLE)
+{
+    struct space_focus_settle_ctx *ctx = context;
+    if (!ctx) return;
+
+    if (ctx->gen != space_manager_current_switch_gen() ||
+        display_space_id(ctx->did) != ctx->sid ||
+        mission_control_is_active()) {
+        goto out;
+    }
+
+    if (ctx->target_wid) {
+        struct window *target_win = window_manager_find_window(&g_window_manager, ctx->target_wid);
+        if (target_win && target_win->application && !window_check_flag(target_win, WINDOW_MINIMIZE) && window_space(target_win->id) == ctx->sid) {
+            window_manager_focus_window_with_raise(&target_win->application->psn, target_win->id, target_win->ref);
+            display_manager_set_active_display_id(ctx->did);
+        } else {
+            display_manager_focus_display(ctx->did, ctx->sid);
+        }
+    } else {
+        struct window *top_win = window_manager_find_window_on_space_by_rank_filtering_window(&g_window_manager, ctx->sid, 1, 0);
+        if (display_manager_active_display_id() != ctx->did ||
+            g_display_manager.current_display_id != ctx->did ||
+            space_manager_active_space() != ctx->sid ||
+            (top_win && g_window_manager.focused_window_id != top_win->id)) {
+            display_manager_focus_display(ctx->did, ctx->sid);
+        }
+    }
+
+out:
+    free(ctx);
 }
 
 static EVENT_HANDLER(DISPLAY_CHANGED)
@@ -1114,18 +1141,33 @@ static EVENT_HANDLER(DISPLAY_RESIZED)
     event_signal_push(SIGNAL_DISPLAY_RESIZED, context);
 }
 
+static void mouse_clear_drag_feedback(void)
+{
+    struct window_node *node = g_mouse_state.feedback_node;
+    if (!node) return;
+    g_mouse_state.feedback_node = NULL;
+    node->insert_dir = 0;
+    insert_feedback_destroy(node);
+}
+
 static EVENT_HANDLER(MOUSE_DOWN)
 {
+    mouse_clear_drag_feedback();
+    red_close_press.pressed = false;
+    dock_follow_mouse_reset();
     g_mouse_state.native_dragged = false;
-    desktop_controls_edge_cancel();
     if (mission_control_is_active())                     goto out;
     if (g_mouse_state.current_action != MOUSE_MODE_NONE) goto out;
 
     CGPoint point = CGEventGetLocation(context);
     debug("%s: %.2f, %.2f\n", __FUNCTION__, point.x, point.y);
 
+    dock_follow_mouse_down(point, context);
+
     struct window *window = window_manager_find_window_at_point(&g_window_manager, point);
     if (!window || window_check_flag(window, WINDOW_FULLSCREEN)) goto out;
+
+    red_close_mouse_down(window, context);
 
     g_mouse_state.window = window;
     g_mouse_state.window_frame = g_mouse_state.window->frame;
@@ -1155,7 +1197,14 @@ out:
 
 static EVENT_HANDLER(MOUSE_UP)
 {
-    desktop_controls_edge_cancel();
+    // Clear before drop operations can remove or rebuild the target node.
+    mouse_clear_drag_feedback();
+    red_close_mouse_up(context);
+    if (!mission_control_is_active()) {
+        dock_follow_mouse_up(CGEventGetLocation(context), context);
+    } else {
+        dock_follow_mouse_reset();
+    }
     if (!g_mouse_state.native_dragged) goto err;
     if (mission_control_is_active()) goto out;
     if (!g_mouse_state.window)       goto res;
@@ -1193,12 +1242,6 @@ static EVENT_HANDLER(MOUSE_UP)
         if (a_node && src_view->sid != dst_view->sid) {
             mouse_drop_no_target(&g_space_manager, &g_window_manager, src_view, dst_view, g_mouse_state.window, a_node);
         } else if (a_node && b_node && a_node != b_node) {
-            if (g_mouse_state.feedback_node) {
-                g_mouse_state.feedback_node->insert_dir = 0;
-                insert_feedback_destroy(g_mouse_state.feedback_node);
-                g_mouse_state.feedback_node = NULL;
-            }
-
             enum mouse_drop_action drop_action = mouse_determine_drop_action(&g_mouse_state, a_node, window, point);
             switch (drop_action) {
             case MOUSE_DROP_ACTION_STACK: {
@@ -1231,10 +1274,11 @@ static EVENT_HANDLER(MOUSE_UP)
     }
 
 err:
-    g_mouse_state.window = NULL;
 res:
-    g_mouse_state.current_action = MOUSE_MODE_NONE;
 out:
+    g_mouse_state.window = NULL;
+    g_mouse_state.current_action = MOUSE_MODE_NONE;
+    g_mouse_state.native_dragged = false;
     CFRelease(context);
 }
 
@@ -1255,7 +1299,6 @@ static EVENT_HANDLER(MOUSE_DRAGGED)
     debug("%s: %.2f, %.2f\n", __FUNCTION__, point.x, point.y);
 
     g_mouse_state.native_dragged = true;
-    desktop_controls_edge_update(g_mouse_state.window->id, point);
 
     if (g_mouse_state.current_action == MOUSE_MODE_MOVE) {
         CGPoint new_point = { g_mouse_state.window_frame.origin.x + (point.x - g_mouse_state.down_location.x),
@@ -1338,7 +1381,7 @@ static EVENT_HANDLER(MOUSE_DRAGGED)
                 insert_feedback_show(b_node);
                 g_mouse_state.feedback_node = b_node;
             }
-        } else if (!b_node) {
+        } else if (!b_node || a_node == b_node) {
             if (g_mouse_state.feedback_node) {
                 g_mouse_state.feedback_node->insert_dir = 0;
                 insert_feedback_destroy(g_mouse_state.feedback_node);
@@ -1552,15 +1595,12 @@ static EVENT_HANDLER(DOCK_DID_RESTART)
 {
     debug("%s:\n", __FUNCTION__);
 
-    if (workspace_is_macos_monterey() ||
-        workspace_is_macos_ventura() ||
-        workspace_is_macos_sonoma() ||
-        workspace_is_macos_sequoia() ||
-        workspace_is_macos_tahoe()) {
+    if (workspace_macos_version_at_least(12, 0)) {
         mission_control_unobserve();
         mission_control_observe();
     }
 
+    space_manager_invalidate_hotkey_cache();
     event_signal_push(SIGNAL_DOCK_DID_RESTART, NULL);
 }
 
@@ -1600,6 +1640,7 @@ static EVENT_HANDLER(MENU_BAR_HIDDEN_CHANGED)
 static EVENT_HANDLER(DOCK_DID_CHANGE_PREF)
 {
     debug("%s:\n", __FUNCTION__);
+    space_manager_invalidate_hotkey_cache();
     space_manager_mark_spaces_invalid(&g_space_manager);
     event_signal_push(SIGNAL_DOCK_DID_CHANGE_PREF, NULL);
 }
@@ -1637,10 +1678,12 @@ static EVENT_HANDLER(DAEMON_MESSAGE)
 
         if ((bytes_read == bytes_to_read) && (rsp = fdopen(param1, "w"))) {
             debug_message(__FUNCTION__, message);
-            handle_message(rsp, message);
+            bool deferred_rsp = handle_message(rsp, message);
 
-            fflush(rsp);
-            fclose(rsp);
+            if (!deferred_rsp) {
+                fflush(rsp);
+                fclose(rsp);
+            }
 
             return;
         }
@@ -1708,7 +1751,7 @@ void event_loop_post(struct event_loop *event_loop, enum event_type type, void *
     sem_post(event_loop->semaphore);
 }
 
-bool event_loop_begin(struct event_loop *event_loop)
+bool event_loop_init(struct event_loop *event_loop)
 {
     if (!memory_pool_init(&event_loop->pool, KILOBYTES(512))) return false;
 
@@ -1719,9 +1762,17 @@ bool event_loop_begin(struct event_loop *event_loop)
     event_loop->head = memory_pool_push(&event_loop->pool, sizeof(struct event));
     event_loop->head->next = NULL;
     event_loop->tail = event_loop->head;
-
     event_loop->is_running = true;
-    pthread_create(&event_loop->thread, NULL, &event_loop_run, event_loop);
 
     return true;
+}
+
+bool event_loop_start(struct event_loop *event_loop)
+{
+    return pthread_create(&event_loop->thread, NULL, &event_loop_run, event_loop) == 0;
+}
+
+bool event_loop_begin(struct event_loop *event_loop)
+{
+    return event_loop_init(event_loop) && event_loop_start(event_loop);
 }

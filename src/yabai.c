@@ -269,6 +269,9 @@ static void parse_arguments(int argc, char **argv)
 #ifndef TESTS
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+
     if (argc > 1) {
         parse_arguments(argc, argv);
     }
@@ -297,8 +300,8 @@ int main(int argc, char **argv)
         error("yabai: could not acquire lock-file! abort..\n");
     }
 
-    if (!event_loop_begin(&g_event_loop)) {
-        error("yabai: could not start event loop! abort..\n");
+    if (!event_loop_init(&g_event_loop)) {
+        error("yabai: could not initialize event loop! abort..\n");
     }
 
     if (!workspace_event_handler_begin(&g_workspace_context)) {
@@ -317,17 +320,10 @@ int main(int argc, char **argv)
         error("yabai: could not start mouse handler! abort..\n");
     }
 
-    if (workspace_is_macos_monterey() ||
-        workspace_is_macos_ventura() ||
-        workspace_is_macos_sonoma() ||
-        workspace_is_macos_sequoia() ||
-        workspace_is_macos_tahoe()) {
+    if (workspace_macos_version_at_least(12, 0)) {
         mission_control_observe();
 
-        if (workspace_is_macos_ventura() ||
-            workspace_is_macos_sonoma() ||
-            workspace_is_macos_sequoia() ||
-            workspace_is_macos_tahoe()) {
+        if (workspace_macos_version_at_least(13, 0)) {
             SLSRegisterConnectionNotifyProc(g_connection, connection_handler, 1327, NULL);
             SLSRegisterConnectionNotifyProc(g_connection, connection_handler, 1328, NULL);
         }
@@ -336,9 +332,11 @@ int main(int argc, char **argv)
     }
 
     SLSRegisterConnectionNotifyProc(g_connection, connection_handler, 808, NULL);
+    SLSRegisterConnectionNotifyProc(g_connection, connection_handler, 815, NULL);
+    SLSRegisterConnectionNotifyProc(g_connection, connection_handler, 816, NULL);
     SLSRegisterConnectionNotifyProc(g_connection, connection_handler, 1202, NULL);
 
-    if (workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
+    if (workspace_macos_version_at_least(15, 0)) {
         SLSRegisterConnectionNotifyProc(g_connection, connection_handler, 804, NULL);
     }
 
@@ -346,8 +344,11 @@ int main(int argc, char **argv)
     space_manager_begin(&g_space_manager);
     window_manager_begin(&g_space_manager, &g_window_manager);
 
-    if (workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
-        update_window_notifications();
+    update_window_notifications();
+    ts_reset();
+
+    if (!event_loop_start(&g_event_loop)) {
+        error("yabai: could not start event loop! abort..\n");
     }
 
     if (!message_loop_begin(g_socket_file)) {

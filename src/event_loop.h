@@ -22,6 +22,8 @@
     EVENT_TYPE_ENTRY(SLS_SPACE_CREATED) \
     EVENT_TYPE_ENTRY(SLS_SPACE_DESTROYED) \
     EVENT_TYPE_ENTRY(SPACE_CHANGED) \
+    EVENT_TYPE_ENTRY(SPACE_FOCUS_SETTLE) \
+    EVENT_TYPE_ENTRY(DOCK_FOLLOW_CHECK) \
     EVENT_TYPE_ENTRY(DISPLAY_ADDED) \
     EVENT_TYPE_ENTRY(DISPLAY_REMOVED) \
     EVENT_TYPE_ENTRY(DISPLAY_MOVED) \
@@ -29,6 +31,7 @@
     EVENT_TYPE_ENTRY(DISPLAY_CHANGED) \
     EVENT_TYPE_ENTRY(MOUSE_DOWN) \
     EVENT_TYPE_ENTRY(MOUSE_UP) \
+    EVENT_TYPE_ENTRY(RED_CLOSE_CHECK) \
     EVENT_TYPE_ENTRY(MOUSE_DRAGGED) \
     EVENT_TYPE_ENTRY(MOUSE_MOVED) \
     EVENT_TYPE_ENTRY(MISSION_CONTROL_SHOW_ALL_WINDOWS) \
@@ -70,6 +73,8 @@ struct event_loop
     struct event *tail;
 };
 
+bool event_loop_init(struct event_loop *event_loop);
+bool event_loop_start(struct event_loop *event_loop);
 bool event_loop_begin(struct event_loop *event_loop);
 void event_loop_post(struct event_loop *event_loop, enum event_type type, void *context, int param1);
 

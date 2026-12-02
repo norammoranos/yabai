@@ -41,6 +41,9 @@
 #include <pwd.h>
 #include <spawn.h>
 #include <libproc.h>
+#include <time.h>
+#include <errno.h>
+#include <stdatomic.h>
 
 #include "misc/extern.h"
 #include "misc/macros.h"
@@ -77,11 +80,11 @@
 #include "window_manager.h"
 #include "mouse_handler.h"
 
-static void desktop_controls_edge_update(uint32_t wid, CGPoint point);
-static void desktop_controls_edge_cancel(void);
 
 #include "sa.m"
 #include "mission_control.c"
+#include "red_close_quit.m"
+#include "dock_follow.m"
 #include "event_loop.c"
 #include "event_signal.c"
 #include "workspace.m"

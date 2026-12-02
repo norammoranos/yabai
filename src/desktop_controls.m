@@ -4,7 +4,8 @@
 #import <dlfcn.h>
 #include "desktop_gesture.h"
 
-static NSString *dc_binary;
+extern char g_socket_file[MAXLEN];
+
 static dispatch_queue_t dc_queue;
 static BOOL dc_enabled, dc_dragging;
 static dispatch_source_t dc_termination;
@@ -13,29 +14,125 @@ static void dc_move_cancel(void);
 static NSStatusItem *dc_status;
 static CFMachPortRef dc_key_tap;
 static BOOL dc_caps, dc_caps_scroll_sent, dc_consumed[128];
+static _Atomic uint64_t dc_space_gen;
+static _Atomic bool dc_option_held;
+static _Atomic bool dc_mt_forwarded[32];
 static void dc_open_overview(void);
+
+static int dc_request_status(NSArray *args, id *json_out)
+{
+    if (json_out) *json_out = nil;
+#ifdef TESTS
+    return test_desktop_request_status(args, json_out);
+#else
+    if (!args || !args.count || !g_socket_file[0]) return 1;
+
+    int arg_count = (int)args.count;
+    const char *utf8_args[arg_count];
+    int arg_lens[arg_count];
+    int message_length = 1;
+
+    for (int i = 0; i < arg_count; ++i) {
+        id obj = args[i];
+        const char *s = [obj isKindOfClass:[NSString class]] ? [(NSString *)obj UTF8String]
+                                                             : [[obj description] UTF8String];
+        if (!s) s = "";
+        utf8_args[i] = s;
+        arg_lens[i] = (int)strlen(s);
+        message_length += arg_lens[i] + 1;
+    }
+
+    char *message = malloc(sizeof(int) + (size_t)message_length);
+    if (!message) return 1;
+
+    memcpy(message, &message_length, sizeof(int));
+    char *cursor = message + sizeof(int);
+    for (int i = 0; i < arg_count; ++i) {
+        memcpy(cursor, utf8_args[i], (size_t)arg_lens[i]);
+        cursor += arg_lens[i];
+        *cursor++ = '\0';
+    }
+    *cursor = '\0';
+
+    int sockfd = -1;
+    if (!socket_open(&sockfd)) {
+        free(message);
+        return 1;
+    }
+
+    struct timeval rcv_tv = { .tv_sec = 3, .tv_usec = 0 };
+    struct timeval snd_tv = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+    setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+
+    if (!socket_connect(sockfd, g_socket_file)) {
+        socket_close(sockfd);
+        free(message);
+        return 1;
+    }
+
+    size_t total_send = sizeof(int) + (size_t)message_length;
+    size_t sent = 0;
+    bool send_ok = true;
+    while (sent < total_send) {
+        ssize_t n = send(sockfd, message + sent, total_send - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            send_ok = false;
+            break;
+        }
+        if (n == 0) {
+            send_ok = false;
+            break;
+        }
+        sent += (size_t)n;
+    }
+    free(message);
+
+    if (!send_ok) {
+        socket_close(sockfd);
+        return 1;
+    }
+
+    shutdown(sockfd, SHUT_WR);
+
+    NSMutableData *data = [[NSMutableData alloc] init];
+    char buf[4096];
+    bool read_ok = true;
+    for (;;) {
+        ssize_t n = read(sockfd, buf, sizeof(buf));
+        if (n > 0) {
+            [data appendBytes:buf length:(NSUInteger)n];
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            read_ok = false;
+            break;
+        }
+    }
+    socket_close(sockfd);
+
+    int status = 1;
+    if (read_ok) {
+        if (data.length > 0 && ((const uint8_t *)data.bytes)[0] == (uint8_t)FAILURE_MESSAGE[0]) {
+            status = 1;
+        } else {
+            status = 0;
+            if (json_out && data.length > 0) {
+                *json_out = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            }
+        }
+    }
+    [data release];
+    return status;
+#endif
+}
 
 static id dc_request(NSArray *args)
 {
-#ifdef TESTS
-    return test_desktop_request(args);
-#else
-    NSTask *task = [[NSTask alloc] init];
-    NSPipe *pipe = [NSPipe pipe];
-    task.launchPath = dc_binary;
-    task.arguments = [@[@"-m"] arrayByAddingObjectsFromArray:args];
-    task.standardOutput = pipe;
-    task.standardError = [NSFileHandle fileHandleWithNullDevice];
-    @try {
-        [task launch];
-        NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
-        [task waitUntilExit];
-        id result = task.terminationStatus == 0 && data.length
-                    ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-        [task release];
-        return result;
-    } @catch (NSException *exception) { (void)exception; [task release]; return nil; }
-#endif
+    id result = nil;
+    return dc_request_status(args, &result) == 0 ? result : nil;
 }
 
 static void dc_command(NSArray *args)
@@ -71,12 +168,24 @@ static NSArray *dc_local_spaces(NSArray *spaces, NSNumber *display)
     return local;
 }
 
+static NSArray *dc_regular_spaces(NSArray *spaces)
+{
+    NSMutableArray *regular = [NSMutableArray array];
+    for (NSDictionary *space in spaces)
+        if (![space[@"is-native-fullscreen"] boolValue]) [regular addObject:space];
+    [regular sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"index"] compare:b[@"index"]]; }];
+    return regular;
+}
+
 static void dc_space_step(BOOL backward)
 {
     CGPoint point = dc_cursor_point();
+    uint64_t gen = atomic_fetch_add_explicit(&dc_space_gen, 1, memory_order_relaxed) + 1;
     dispatch_async(dc_queue, ^{ @autoreleasepool {
+        if (gen != atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) return;
         NSNumber *display = dc_cursor_display_at(point);
         NSArray *local = dc_local_spaces(dc_request(@[@"query", @"--spaces"]), display);
+        if (gen != atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) return;
         NSInteger active = -1;
         for (NSInteger i = 0; i < (NSInteger)local.count; ++i)
             if ([local[i][@"is-visible"] boolValue]) active = i;
@@ -86,19 +195,41 @@ static void dc_space_step(BOOL backward)
     } });
 }
 
-static void dc_space_number(NSInteger number, BOOL move, BOOL send)
+static void dc_space_recent(void)
+{
+    uint64_t gen = atomic_fetch_add_explicit(&dc_space_gen, 1, memory_order_relaxed) + 1;
+    dispatch_async(dc_queue, ^{ @autoreleasepool {
+        if (gen != atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) return;
+        dc_request(@[@"space", @"--focus", @"recent"]);
+    } });
+}
+
+static void dc_space_number(NSInteger number, BOOL move, BOOL send, BOOL global)
 {
     CGPoint point = dc_cursor_point();
+    uint64_t gen = atomic_fetch_add_explicit(&dc_space_gen, 1, memory_order_relaxed) + 1;
+    bool pure_focus = !move && !send;
     dispatch_async(dc_queue, ^{ @autoreleasepool {
+        if (pure_focus && gen != atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) return;
         NSArray *spaces = dc_request(@[@"query", @"--spaces"]);
-        NSArray *local = dc_local_spaces(spaces, dc_cursor_display_at(point));
-        if(number<1||number>(NSInteger)local.count)return;
-        // Same local-slot contract as the previous profile: Caps+1 selects
-        // the first Space of the cursor display, not a different monitor.
-        NSDictionary *target=local[number-1];
+        NSArray *targets = global ? dc_regular_spaces(spaces)
+                                  : dc_local_spaces(spaces, dc_cursor_display_at(point));
+        if (pure_focus && gen != atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) return;
+        if (number < 1 || number > (NSInteger)targets.count) return;
+        // Caps+1..9 keep local slots; Caps+Option+1..9 jump globally.
+        NSDictionary *target = targets[number - 1];
         NSString *index = [target[@"index"] stringValue];
-        if (move) dc_request(@[@"window", @"--space", index]);
-        if (!send) dc_request(@[@"space", @"--focus", index]);
+        if (move) {
+            dc_request(@[@"window", @"--space", index]);
+#ifndef TESTS
+            if (!send) usleep(35000);
+#endif
+        }
+        if (!send) {
+            if (move || gen == atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) {
+                dc_request(@[@"space", @"--focus", index]);
+            }
+        }
     } });
 }
 
@@ -134,15 +265,24 @@ static void dc_resize_selected(BOOL grow)
     } });
 }
 
+static NSDictionary *dc_action_from_data(NSData *data, NSString *name)
+{
+    if (!data || !name) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *action = ((NSDictionary *)parsed)[name];
+    return [action isKindOfClass:[NSDictionary class]] ? action : nil;
+}
+
 static void dc_launch_action(NSString *name)
 {
     dispatch_async(dc_queue, ^{ @autoreleasepool {
         NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@".config/yabai-os-settings/actions.json"];
-        NSDictionary *actions = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:path] options:0 error:NULL];
-        NSDictionary *action = actions[name];
-        if (![action[@"executable"] isKindOfClass:[NSString class]]) return;
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        NSDictionary *action = dc_action_from_data(data, name);
+        if (!action || ![action[@"executable"] isKindOfClass:[NSString class]]) return;
         NSTask *task = [[NSTask alloc] init]; task.launchPath = action[@"executable"];
-        task.arguments = action[@"arguments"] ?: @[];
+        task.arguments = [action[@"arguments"] isKindOfClass:[NSArray class]] ? action[@"arguments"] : @[];
         task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
         task.standardError = [NSFileHandle fileHandleWithNullDevice];
         @try { [task launch]; } @catch (NSException *exception) { (void)exception; }
@@ -174,11 +314,24 @@ static void dc_restore_caps(void)
 
 @interface YabaiDesktopControls : NSObject
 - (void)toggleOverview:(id)sender;
+- (void)refreshDock:(id)sender;
 - (void)quitDesktop:(id)sender;
 @end
 static YabaiDesktopControls *dc_target;
 @implementation YabaiDesktopControls
 - (void)toggleOverview:(id)sender {(void)sender;dc_open_overview();}
+- (void)refreshDock:(id)sender {
+    (void)sender;
+    dispatch_async(dc_queue, ^{ @autoreleasepool {
+        NSTask *task = [[NSTask alloc] init];
+        task.launchPath = @"/usr/bin/killall";
+        task.arguments = @[@"Dock"];
+        task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+        @try { [task launch]; [task waitUntilExit]; } @catch (NSException *exception) { (void)exception; }
+        [task release];
+    } });
+}
 - (void)quitDesktop:(id)sender {
     (void)sender;dc_move_cancel();dc_multitouch_stop();dc_restore_caps();[NSApp terminate:nil];
 }
@@ -188,7 +341,8 @@ static BOOL dc_key_action(CGKeyCode key, CGEventFlags flags)
 {
     BOOL shift=flags&kCGEventFlagMaskShift,option=flags&kCGEventFlagMaskAlternate,control=flags&kCGEventFlagMaskControl;
     static const CGKeyCode digits[]={18,19,20,21,23,22,26,28,25};
-    for(int i=0;i<9;i++) if(key==digits[i]) { dc_space_number(i+1,shift,shift&&option);return YES; }
+    for(int i=0;i<9;i++) if(key==digits[i]) { dc_space_number(i+1,shift,shift&&option,!shift&&option);return YES; }
+    if(key==50 && !(flags & (kCGEventFlagMaskShift | kCGEventFlagMaskAlternate | kCGEventFlagMaskControl | kCGEventFlagMaskCommand))) { dc_space_recent();return YES; }
     if(key==48) { if(option)dc_display_cycle(shift);else dc_space_step(shift);return YES; }
     if(key==31 && control) { dc_open_overview();return YES; }
     if(key==31) { dc_command(@[@"window",@"--toggle",@"float"]);return YES; }
@@ -224,18 +378,87 @@ static BOOL dc_key_action(CGKeyCode key, CGEventFlags flags)
     if(key==123||key==124||key==125||key==126) {
         NSString *direction=key==123?@"west":key==124?@"east":key==125?@"south":@"north";
         if(shift&&(control||option)) { dc_command(@[@"window",@"--display",direction]);dc_command(@[@"display",@"--focus",direction]); }
-        else dc_command(@[control?@"display":@"window",shift?@"--swap":@"--focus",direction]);return YES;
+        else if(shift) {
+            dispatch_async(dc_queue, ^{ @autoreleasepool {
+                if(dc_request_status(@[@"window",@"--swap",direction],NULL)!=0) {
+                    if(dc_request_status(@[@"window",@"--display",direction],NULL)==0) {
+                        dc_request_status(@[@"display",@"--focus",direction],NULL);
+                    }
+                }
+            } });
+        }
+        else if(control) { dc_command(@[@"display",@"--focus",direction]); }
+        else if(!option && !(flags & kCGEventFlagMaskCommand)) {
+            dispatch_async(dc_queue, ^{ @autoreleasepool {
+                if(dc_request_status(@[@"window",@"--focus",direction],NULL)!=0) {
+                    dc_request_status(@[@"display",@"--focus",direction],NULL);
+                }
+            } });
+        }
+        else { dc_command(@[@"window",@"--focus",direction]); }
+        return YES;
     }
     return NO;
+}
+
+
+// Modifier-only language chord. Other keys/modifiers cancel until fully released.
+static BOOL dc_language_armed, dc_language_blocked;
+static void dc_language_next(void)
+{
+    NSDictionary *filter = @{
+        (NSString *)kTISPropertyInputSourceCategory: (NSString *)kTISCategoryKeyboardInputSource,
+        (NSString *)kTISPropertyInputSourceIsEnabled: @YES,
+        (NSString *)kTISPropertyInputSourceIsSelectCapable: @YES
+    };
+    CFArrayRef sources = TISCreateInputSourceList((CFDictionaryRef)filter, false);
+    TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
+    if (sources && current) {
+        CFIndex count = CFArrayGetCount(sources);
+        for (CFIndex i = 0; i < count; ++i) {
+            if (CFEqual(current, CFArrayGetValueAtIndex(sources, i))) {
+                if (count > 1) TISSelectInputSource((TISInputSourceRef)CFArrayGetValueAtIndex(sources, (i+1)%count));
+                break;
+            }
+        }
+    }
+    if (current) CFRelease(current);
+    if (sources) CFRelease(sources);
+}
+
+static void dc_language_event(CGEventType type, CGEventFlags flags)
+{
+    const CGEventFlags chord = kCGEventFlagMaskShift | kCGEventFlagMaskCommand;
+    const CGEventFlags relevant = chord | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskSecondaryFn;
+    CGEventFlags mods = flags & relevant;
+    if (type != kCGEventFlagsChanged) {
+        if (mods || dc_language_armed) { dc_language_armed = NO; dc_language_blocked = YES; }
+        return;
+    }
+    if (dc_caps || (mods & ~chord)) { dc_language_armed = NO; dc_language_blocked = YES; }
+    if (!dc_language_blocked && mods == chord) dc_language_armed = YES;
+    if (dc_language_armed && mods != chord) {
+        dc_language_armed = NO; dc_language_blocked = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ dc_language_next(); });
+    }
+    if (!mods) dc_language_blocked = NO;
 }
 
 static CGEventRef dc_keyboard(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *context)
 {
     (void)proxy;(void)context;
     if(type==kCGEventTapDisabledByTimeout||type==kCGEventTapDisabledByUserInput) {
-        dc_caps=NO;dc_caps_scroll_sent=NO; memset(dc_consumed,0,sizeof(dc_consumed)); CGEventTapEnable(dc_key_tap,true);return event;
+        dc_language_armed=NO;dc_language_blocked=YES;dc_caps=NO;dc_caps_scroll_sent=NO;
+        atomic_store_explicit(&dc_option_held, false, memory_order_relaxed);
+        memset(dc_consumed,0,sizeof(dc_consumed)); CGEventTapEnable(dc_key_tap,true);return event;
     }
     if(CGEventGetIntegerValueField(event,kCGEventSourceUserData)==0x59414241) return event;
+    CGEventFlags flags = CGEventGetFlags(event);
+    if(type==kCGEventFlagsChanged||type==kCGEventKeyDown||type==kCGEventKeyUp) {
+        atomic_store_explicit(&dc_option_held, (flags & kCGEventFlagMaskAlternate) != 0, memory_order_relaxed);
+    }
+    dc_language_event(type, flags);
+    if(type==kCGEventFlagsChanged) return event;
     if(type==kCGEventScrollWheel) {
         double delta=CGEventGetDoubleValueField(event,kCGScrollWheelEventPointDeltaAxis1);
         if(delta==0)delta=CGEventGetIntegerValueField(event,kCGScrollWheelEventDeltaAxis1);
@@ -245,6 +468,7 @@ static CGEventRef dc_keyboard(CGEventTapProxy proxy, CGEventType type, CGEventRe
         }
         return event;
     }
+    if(type!=kCGEventKeyDown && type!=kCGEventKeyUp) return event;
     CGKeyCode key=(CGKeyCode)CGEventGetIntegerValueField(event,kCGKeyboardEventKeycode);
     if(key==79) { // Caps is remapped to F18 by the owned profile, preserving physical modifiers.
         if(type==kCGEventKeyDown) {
@@ -256,7 +480,13 @@ static CGEventRef dc_keyboard(CGEventTapProxy proxy, CGEventType type, CGEventRe
     }
     if(type==kCGEventKeyUp&&key<128&&dc_consumed[key]) {dc_consumed[key]=NO;return NULL;}
     if(type==kCGEventKeyDown&&dc_caps) {
-        if(dc_key_action(key,CGEventGetFlags(event))) {if(key<128)dc_consumed[key]=YES;return NULL;}
+        if(CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)!=0) {
+            bool unmodified = !(flags & (kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskCommand));
+            bool repeatable = (key == 24 || key == 27 || key == 33 || key == 30 ||
+                               ((key >= 123 && key <= 126) && unmodified));
+            if(!repeatable) return (key < 128 && dc_consumed[key]) ? NULL : event;
+        }
+        if(dc_key_action(key,flags)) {if(key<128)dc_consumed[key]=YES;return NULL;}
     }
     return event;
 }
@@ -278,6 +508,21 @@ static void dc_move_event(CGEventType type, CGPoint point)
     CGEventPost(kCGHIDEventTap,event);CFRelease(event);
 }
 
+static bool dc_mt_should_forward(NSUInteger slot, int touching)
+{
+    if (slot >= 32) return false;
+    bool was_forwarded = atomic_load_explicit(&dc_mt_forwarded[slot], memory_order_acquire);
+    bool should_start = (!was_forwarded && touching == 3 && atomic_load_explicit(&dc_option_held, memory_order_relaxed));
+    if (!was_forwarded && !should_start) return false;
+
+    if (touching == 0) {
+        atomic_store_explicit(&dc_mt_forwarded[slot], false, memory_order_release);
+    } else {
+        atomic_store_explicit(&dc_mt_forwarded[slot], true, memory_order_release);
+    }
+    return true;
+}
+
 static int dc_mt_frame(void *device,void *fingers,int count,double timestamp,int frame,void *context)
 {
     (void)device;(void)timestamp;(void)frame;
@@ -290,12 +535,14 @@ static int dc_mt_frame(void *device,void *fingers,int count,double timestamp,int
     }
     if(touching) {x/=touching;y/=touching;}
     NSUInteger slot=(NSUInteger)context;
+    if(!dc_mt_should_forward(slot, touching)) return 0;
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL option=CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState)&kCGEventFlagMaskAlternate;
         enum desktop_gesture_action action=desktop_gesture_update(&dc_gesture[slot],touching,option,x,y);
         if(action==DESKTOP_GESTURE_MOVE_BEGIN&&!dc_dragging) {
             CGEventRef event=CGEventCreate(NULL);dc_move_origin=CGEventGetLocation(event);CFRelease(event);
-            dc_move_x=x;dc_move_y=y;dc_move_slot=slot;dc_dragging=YES;dc_move_event(kCGEventLeftMouseDown,dc_move_origin);
+            dc_move_x=x;dc_move_y=y;dc_move_slot=slot;dc_dragging=YES;
+            dc_move_event(kCGEventLeftMouseDown,dc_move_origin);
         } else if(action==DESKTOP_GESTURE_MOVE&&dc_dragging&&slot==dc_move_slot) {
             CGPoint point={dc_move_origin.x+(x-dc_move_x)*1800,dc_move_origin.y-(y-dc_move_y)*1100};
             CGWarpMouseCursorPosition(point);dc_move_event(kCGEventLeftMouseDragged,point);
@@ -313,6 +560,8 @@ static void dc_move_cancel(void)
         CGEventRef event=CGEventCreate(NULL);CGPoint point=CGEventGetLocation(event);CFRelease(event);
         dc_move_event(kCGEventLeftMouseUp,point);dc_dragging=NO;
     }
+    atomic_store_explicit(&dc_option_held, false, memory_order_relaxed);
+    for(int i=0;i<32;i++) atomic_store_explicit(&dc_mt_forwarded[i], false, memory_order_release);
     memset(dc_gesture,0,sizeof(dc_gesture));dc_caps=NO;dc_caps_scroll_sent=NO;
 }
 
@@ -346,11 +595,10 @@ static void dc_multitouch_begin(void)
 static void desktop_controls_begin(void)
 {
     const char *enabled=getenv("YABAI_DESKTOP_CONTROLS");if(!enabled||strcmp(enabled,"1"))return;
-    char path[4096];uint32_t size=sizeof(path);if(_NSGetExecutablePath(path,&size))return;
-    dc_binary=[[NSString stringWithUTF8String:path] copy];dc_queue=dispatch_queue_create("yabai.desktop-controls",DISPATCH_QUEUE_SERIAL);
+    dc_queue=dispatch_queue_create("yabai.desktop-controls",DISPATCH_QUEUE_SERIAL);
     dc_target=[[YabaiDesktopControls alloc] init];
     dc_key_tap=CGEventTapCreate(kCGHIDEventTap,kCGHeadInsertEventTap,kCGEventTapOptionDefault,
-                             CGEventMaskBit(kCGEventKeyDown)|CGEventMaskBit(kCGEventKeyUp)|CGEventMaskBit(kCGEventScrollWheel),dc_keyboard,NULL);
+                             CGEventMaskBit(kCGEventFlagsChanged)|CGEventMaskBit(kCGEventKeyDown)|CGEventMaskBit(kCGEventKeyUp)|CGEventMaskBit(kCGEventScrollWheel)|CGEventMaskBit(kCGEventLeftMouseDown)|CGEventMaskBit(kCGEventRightMouseDown)|CGEventMaskBit(kCGEventOtherMouseDown),dc_keyboard,NULL);
     if(!dc_key_tap) {fprintf(stderr,"yabai: Caps controls event tap unavailable\n");return;}
     CFRunLoopSourceRef source=CFMachPortCreateRunLoopSource(NULL,dc_key_tap,0);
     CFRunLoopAddSource(CFRunLoopGetMain(),source,kCFRunLoopCommonModes);CFRelease(source);
@@ -370,6 +618,8 @@ static void desktop_controls_begin(void)
     NSMenu *menu=[[[NSMenu alloc] initWithTitle:@"yabai"] autorelease];
     NSMenuItem *overview=[[[NSMenuItem alloc] initWithTitle:@"Обзор столов" action:@selector(toggleOverview:) keyEquivalent:@""] autorelease];
     overview.target=dc_target;[menu addItem:overview];
+    NSMenuItem *refresh=[[[NSMenuItem alloc] initWithTitle:@"Обновить Dock (переходы)" action:@selector(refreshDock:) keyEquivalent:@""] autorelease];
+    refresh.target=dc_target;[menu addItem:refresh];
     NSMenuItem *quit=[[[NSMenuItem alloc] initWithTitle:@"Завершить yabai" action:@selector(quitDesktop:) keyEquivalent:@""] autorelease];
     quit.target=dc_target;[menu addItem:quit];dc_status.menu=menu;
     fprintf(stderr,"yabai: desktop controls ready (Caps, native Mission Control, Option+3)\n");
@@ -378,50 +628,4 @@ static void desktop_controls_begin(void)
 static bool desktop_controls_suppress_dock_gesture(CGEventRef event)
 {
     return dc_enabled && (dc_dragging || (CGEventGetFlags(event)&kCGEventFlagMaskAlternate));
-}
-
-static uint64_t dc_edge_generation;
-static uint32_t dc_edge_window;
-static int dc_edge_side;
-static bool dc_edge_fired;
-
-static void desktop_controls_edge_cancel(void)
-{
-    dispatch_async(dispatch_get_main_queue(), ^{
-        __atomic_add_fetch(&dc_edge_generation,1,__ATOMIC_RELAXED);dc_edge_window=0;dc_edge_side=0;dc_edge_fired=false;
-    });
-}
-
-static void desktop_controls_edge_update(uint32_t wid, CGPoint point)
-{
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if(!dc_enabled) return;
-        CGDirectDisplayID display=0;uint32_t count=0;
-        if(CGGetDisplaysWithPoint(point,1,&display,&count)!=kCGErrorSuccess||!count)return;
-        CGRect bounds=CGDisplayBounds(display);
-        int side=point.x<=CGRectGetMinX(bounds)+12?-1:point.x>=CGRectGetMaxX(bounds)-12?1:0;
-        if(!side) {__atomic_add_fetch(&dc_edge_generation,1,__ATOMIC_RELAXED);dc_edge_side=0;dc_edge_window=0;dc_edge_fired=false;return;}
-        if(dc_edge_window==wid&&dc_edge_side==side) return;
-        dc_edge_window=wid;dc_edge_side=side;dc_edge_fired=false;
-        uint64_t generation=__atomic_add_fetch(&dc_edge_generation,1,__ATOMIC_RELAXED);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-            if(generation!=__atomic_load_n(&dc_edge_generation,__ATOMIC_RELAXED)||dc_edge_fired||(!dc_dragging&&!CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,kCGMouseButtonLeft)))return;
-            dc_edge_fired=true;
-            dispatch_async(dc_queue, ^{ @autoreleasepool {
-                NSNumber *cursor=dc_cursor_display_at(dc_cursor_point());
-                NSArray *spaces=dc_request(@[@"query",@"--spaces"]);NSMutableArray *local=[NSMutableArray array];NSInteger active=-1;
-                for(NSDictionary *space in spaces) if([space[@"display"] isEqual:cursor]&&![space[@"is-native-fullscreen"] boolValue]) {
-                    if([space[@"is-visible"] boolValue])active=local.count;[local addObject:space];
-                }
-                NSInteger destination=active+side;
-                if(active<0||destination<0||destination>=(NSInteger)local.count)return;
-                NSString *target=[local[destination][@"index"] stringValue];
-                // The IPC queue may have been busy after the dwell timer fired.
-                // Recheck cancellation and the button at execution time.
-                if(generation!=__atomic_load_n(&dc_edge_generation,__ATOMIC_RELAXED)||!CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,kCGMouseButtonLeft))return;
-                dc_request(@[@"window",[NSString stringWithFormat:@"%u",wid],@"--space",target]);
-                dc_request(@[@"space",@"--focus",target]);
-            } });
-        });
-    });
 }

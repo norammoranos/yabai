@@ -32,7 +32,7 @@ CFStringRef window_display_uuid(uint32_t wid)
 {
     CFStringRef uuid = SLSCopyManagedDisplayForWindow(g_connection, wid);
     if (!uuid) {
-        CGRect frame;
+        CGRect frame = {0};
         SLSGetWindowBounds(g_connection, wid, &frame);
         uuid = SLSCopyBestManagedDisplayForRect(g_connection, frame);
     }
@@ -200,7 +200,7 @@ void window_nonax_serialize(FILE *rsp, uint32_t wid, uint64_t flags)
     if (flags & WINDOW_PROPERTY_FRAME) {
         if (did_output) fprintf(rsp, ",\n");
 
-        CGRect frame;
+        CGRect frame = {0};
         SLSGetWindowBounds(g_connection, wid, &frame);
 
         fprintf(rsp, "\t\"frame\":{\n\t\t\"x\":%.4f,\n\t\t\"y\":%.4f,\n\t\t\"w\":%.4f,\n\t\t\"h\":%.4f\n\t}", frame.origin.x, frame.origin.y, frame.size.width, frame.size.height);
@@ -925,7 +925,7 @@ int window_level(uint32_t wid)
 {
     int level = 0;
 
-    if (workspace_is_macos_ventura() || workspace_is_macos_sonoma() || workspace_is_macos_sequoia() || workspace_is_macos_tahoe()) {
+    if (workspace_macos_version_at_least(13, 0)) {
         CFArrayRef window_ref = cfarray_of_cfnumbers(&wid, sizeof(uint32_t), 1, kCFNumberSInt32Type);
 
         CFTypeRef query = SLSWindowQueryWindows(g_connection, window_ref, 1);
@@ -970,7 +970,7 @@ static int SLSGetWindowSubLevel__Internal(int cid, uint32_t wid)
     msg.header.msgh_bits = 0x1513;
     msg.header.msgh_remote_port = CGSGetConnectionPortById(cid);
     msg.header.msgh_local_port = mig_get_special_reply_port();
-    msg.header.msgh_id = workspace_is_macos_tahoe() ? 0x76E3 : 0x73C3;
+    msg.header.msgh_id = workspace_macos_version_at_least(26, 0) ? 0x76E3 : 0x73C3;
     mach_msg(&msg.header, MACH_SEND_MSG|MACH_RCV_MSG, 0x24, 0x30, msg.header.msgh_local_port, 0, 0);
 
     return msg.sub_level;
@@ -1084,6 +1084,14 @@ out:
     return win;
 }
 
+// Ordered-out windows remain AX-visible in some applications. This is distinct
+// from being on an inactive Space; WindowServer keeps those windows ordered in.
+int window_ordering_state(uint32_t wid)
+{
+    uint8_t ordered_in = 0;
+    return SLSWindowIsOrderedIn(g_connection, wid, &ordered_in) == kCGErrorSuccess ? ordered_in != 0 : -1;
+}
+
 bool window_is_standard(struct window *window)
 {
     bool standard_win = false;
@@ -1122,6 +1130,7 @@ struct window *window_create(struct application *application, AXUIElementRef win
 
     window->application = application;
     window->ref = window_ref;
+    if (window->ref) AXUIElementSetMessagingTimeout(window->ref, 0.25);
     window->id = window_id;
     window->id_ptr = &window->id;
     window->frame = window_ax_frame(window);

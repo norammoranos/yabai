@@ -33,10 +33,21 @@ static MOUSE_HANDLER(mouse_handler)
         uint8_t mod = mouse_mod_from_cgflags(CGEventGetFlags(event));
         event_loop_post(&g_event_loop, MOUSE_DOWN, (void *) CFRetain(event), mod);
 
+        mouse_state->drag_detected = false;
         if (mod == mouse_state->modifier) {
+            if (mouse_state->consumed_event) {
+                CFRelease(mouse_state->consumed_event);
+                mouse_state->consumed_event = NULL;
+            }
             mouse_state->consume_mouse_click = true;
             mouse_state->consumed_event = (CGEventRef) CFRetain(event);
             return NULL;
+        } else if (mouse_state->consume_mouse_click) {
+            if (mouse_state->consumed_event) {
+                CFRelease(mouse_state->consumed_event);
+                mouse_state->consumed_event = NULL;
+            }
+            mouse_state->consume_mouse_click = false;
         }
     } break;
     case kCGEventLeftMouseUp:
@@ -44,14 +55,17 @@ static MOUSE_HANDLER(mouse_handler)
         event_loop_post(&g_event_loop, MOUSE_UP, (void *) CFRetain(event), 0);
 
         if (mouse_state->consume_mouse_click) {
-            if (!mouse_state->drag_detected) {
+            if (!mouse_state->drag_detected && mouse_state->consumed_event) {
                 CGEventTapPostEvent(proxy, mouse_state->consumed_event);
                 CGEventTapPostEvent(proxy, event);
             }
 
             mouse_state->drag_detected = false;
             mouse_state->consume_mouse_click = false;
-            CFRelease(mouse_state->consumed_event);
+            if (mouse_state->consumed_event) {
+                CFRelease(mouse_state->consumed_event);
+                mouse_state->consumed_event = NULL;
+            }
             return NULL;
         }
     } break;

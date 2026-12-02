@@ -27,19 +27,21 @@ bool space_manager_query_spaces_for_window(FILE *rsp, struct window *window, uin
 {
     TIME_FUNCTION;
 
-    int space_count;
+    int space_count = 0;
     uint64_t *space_list = window_space_list(window->id, &space_count);
     if (!space_list) return false;
 
     fprintf(rsp, "[");
+    bool first = true;
     for (int i = 0; i < space_count; ++i) {
         struct view *view = space_manager_query_view(&g_space_manager, space_list[i]);
         if (!view) continue;
 
+        if (!first) fprintf(rsp, ",");
         view_serialize(rsp, view, flags);
-        fprintf(rsp, "%c", i < space_count - 1 ? ',' : ']');
+        first = false;
     }
-    fprintf(rsp, "\n");
+    fprintf(rsp, "]\n");
 
     return true;
 }
@@ -48,19 +50,21 @@ bool space_manager_query_spaces_for_display(FILE *rsp, uint32_t did, uint64_t fl
 {
     TIME_FUNCTION;
 
-    int space_count;
+    int space_count = 0;
     uint64_t *space_list = display_space_list(did, &space_count);
     if (!space_list) return false;
 
     fprintf(rsp, "[");
+    bool first = true;
     for (int i = 0; i < space_count; ++i) {
         struct view *view = space_manager_query_view(&g_space_manager, space_list[i]);
         if (!view) continue;
 
+        if (!first) fprintf(rsp, ",");
         view_serialize(rsp, view, flags);
-        fprintf(rsp, "%c", i < space_count - 1 ? ',' : ']');
+        first = false;
     }
-    fprintf(rsp, "\n");
+    fprintf(rsp, "]\n");
 
     return true;
 }
@@ -69,13 +73,17 @@ bool space_manager_query_spaces_for_displays(FILE *rsp, uint64_t flags)
 {
     TIME_FUNCTION;
 
-    int display_count;
+    int display_count = 0;
     uint32_t *display_list = display_manager_active_display_list(&display_count);
-    if (!display_list) return false;
+    if (!display_list) {
+        fprintf(rsp, "[]\n");
+        return display_count == 0;
+    }
 
     fprintf(rsp, "[");
+    bool first = true;
     for (int i = 0; i < display_count; ++i) {
-        int space_count;
+        int space_count = 0;
         uint64_t *space_list = display_space_list(display_list[i], &space_count);
         if (!space_list) continue;
 
@@ -83,13 +91,12 @@ bool space_manager_query_spaces_for_displays(FILE *rsp, uint64_t flags)
             struct view *view = space_manager_query_view(&g_space_manager, space_list[j]);
             if (!view) continue;
 
+            if (!first) fprintf(rsp, ",");
             view_serialize(rsp, view, flags);
-            if (j < space_count - 1) fprintf(rsp, ",");
+            first = false;
         }
-
-        fprintf(rsp, "%c", i < display_count - 1 ? ',' : ']');
     }
-    fprintf(rsp, "\n");
+    fprintf(rsp, "]\n");
 
     return true;
 }
@@ -938,25 +945,261 @@ static int space_manager_native_desktop_number(uint64_t sid)
     return result;
 }
 
-static enum space_op_error space_manager_focus_space_using_keyboard(uint32_t did, uint64_t sid)
+struct space_symbolic_hotkey
+{
+    bool available;
+    CGKeyCode key;
+    CGEventFlags flags;
+};
+
+static pthread_mutex_t g_hotkey_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct space_symbolic_hotkey g_hotkey_cache[9];
+static uint64_t g_hotkey_cache_ns;
+static bool g_hotkey_cache_valid;
+
+static _Atomic uint64_t g_space_switch_gen;
+static _Atomic uint64_t g_last_manual_space_switch_ns;
+static dispatch_queue_t g_space_focus_queue;
+
+static pthread_mutex_t g_display_gen_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    uint32_t did;
+    uint64_t gen;
+    uint64_t sid;
+} g_display_switch_gens[32];
+static int g_display_switch_gen_count;
+
+enum space_switch_action {
+    SPACE_SWITCH_PROCEED = 0,
+    SPACE_SWITCH_ALREADY_ACTIVE,
+    SPACE_SWITCH_ABORT,
+    SPACE_SWITCH_DEFER_SAME_SID,
+};
+
+static struct {
+    uint32_t did;
+    uint64_t last_post_ns;
+} g_queue_display_posts[32];
+static int g_queue_display_post_count;
+
+void space_manager_invalidate_hotkey_cache(void)
+{
+    pthread_mutex_lock(&g_hotkey_cache_lock);
+    g_hotkey_cache_valid = false;
+    g_hotkey_cache_ns = 0;
+    pthread_mutex_unlock(&g_hotkey_cache_lock);
+}
+
+uint64_t space_manager_current_switch_gen(void)
+{
+    return atomic_load_explicit(&g_space_switch_gen, memory_order_acquire);
+}
+
+uint64_t space_manager_last_manual_switch_ns(void)
+{
+    return atomic_load_explicit(&g_last_manual_space_switch_ns, memory_order_acquire);
+}
+
+static void space_manager_record_display_gen(uint32_t did, uint64_t gen, uint64_t sid)
+{
+    pthread_mutex_lock(&g_display_gen_lock);
+    for (int i = 0; i < g_display_switch_gen_count; ++i) {
+        if (g_display_switch_gens[i].did == did) {
+            g_display_switch_gens[i].gen = gen;
+            g_display_switch_gens[i].sid = sid;
+            pthread_mutex_unlock(&g_display_gen_lock);
+            return;
+        }
+    }
+    int slot = g_display_switch_gen_count < 32 ? g_display_switch_gen_count++ : 0;
+    g_display_switch_gens[slot].did = did;
+    g_display_switch_gens[slot].gen = gen;
+    g_display_switch_gens[slot].sid = sid;
+    pthread_mutex_unlock(&g_display_gen_lock);
+}
+
+static void space_manager_get_display_latest(uint32_t did, uint64_t *gen_out, uint64_t *sid_out)
+{
+    uint64_t gen = 0;
+    uint64_t sid = 0;
+    pthread_mutex_lock(&g_display_gen_lock);
+    for (int i = 0; i < g_display_switch_gen_count; ++i) {
+        if (g_display_switch_gens[i].did == did) {
+            gen = g_display_switch_gens[i].gen;
+            sid = g_display_switch_gens[i].sid;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_display_gen_lock);
+    if (gen_out) *gen_out = gen;
+    if (sid_out) *sid_out = sid;
+}
+
+static enum space_switch_action space_manager_evaluate_request(
+    uint64_t active_sid,
+    uint64_t target_sid,
+    bool has_rsp,
+    uint64_t gen,
+    uint64_t global_gen,
+    uint64_t latest_did_gen,
+    uint64_t latest_did_sid)
+{
+    if (active_sid == target_sid) return SPACE_SWITCH_ALREADY_ACTIVE;
+    if (latest_did_gen != gen) {
+        if (has_rsp && latest_did_sid == target_sid) return SPACE_SWITCH_DEFER_SAME_SID;
+        return SPACE_SWITCH_ABORT;
+    }
+    if (!has_rsp && gen != global_gen) return SPACE_SWITCH_ABORT;
+    return SPACE_SWITCH_PROCEED;
+}
+
+static uint64_t space_manager_queue_last_post_ns(uint32_t did)
+{
+    for (int i = 0; i < g_queue_display_post_count; ++i) {
+        if (g_queue_display_posts[i].did == did) {
+            return g_queue_display_posts[i].last_post_ns;
+        }
+    }
+    return 0;
+}
+
+static void space_manager_queue_set_last_post_ns(uint32_t did, uint64_t post_ns)
+{
+    for (int i = 0; i < g_queue_display_post_count; ++i) {
+        if (g_queue_display_posts[i].did == did) {
+            g_queue_display_posts[i].last_post_ns = post_ns;
+            return;
+        }
+    }
+    int slot = g_queue_display_post_count < 32 ? g_queue_display_post_count++ : 0;
+    g_queue_display_posts[slot].did = did;
+    g_queue_display_posts[slot].last_post_ns = post_ns;
+}
+
+static bool space_manager_lookup_desktop_hotkey(int number, CGKeyCode *key_out, CGEventFlags *flags_out)
+{
+    if (number < 1 || number > 9) return false;
+    int idx = number - 1;
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+    pthread_mutex_lock(&g_hotkey_cache_lock);
+    bool expired = !g_hotkey_cache_valid || (now_ns < g_hotkey_cache_ns) || ((now_ns - g_hotkey_cache_ns) >= 2ULL * NSEC_PER_SEC);
+    bool disabled = !g_hotkey_cache[idx].available;
+    if (expired || disabled) {
+        @autoreleasepool {
+            CFPreferencesAppSynchronize(CFSTR("com.apple.symbolichotkeys"));
+            CFPropertyListRef prefs = CFPreferencesCopyAppValue(CFSTR("AppleSymbolicHotKeys"), CFSTR("com.apple.symbolichotkeys"));
+            NSDictionary *hotkeys = [((id)prefs) isKindOfClass:[NSDictionary class]] ? (NSDictionary *)prefs : nil;
+            for (int n = 1; n <= 9; ++n) {
+                NSDictionary *shortcut = hotkeys ? hotkeys[[NSString stringWithFormat:@"%d", 117 + n]] : nil;
+                NSDictionary *value = ([shortcut isKindOfClass:[NSDictionary class]] && [shortcut[@"value"] isKindOfClass:[NSDictionary class]])
+                                    ? shortcut[@"value"] : nil;
+                NSArray *parameters = value ? value[@"parameters"] : nil;
+                bool available = [shortcut isKindOfClass:[NSDictionary class]]
+                              && [shortcut[@"enabled"] boolValue]
+                              && [parameters isKindOfClass:[NSArray class]]
+                              && parameters.count == 3;
+                g_hotkey_cache[n - 1].available = available;
+                g_hotkey_cache[n - 1].key = available ? [parameters[1] unsignedShortValue] : 0;
+                g_hotkey_cache[n - 1].flags = available ? [parameters[2] unsignedLongLongValue] : 0;
+            }
+            if (prefs) CFRelease(prefs);
+        }
+        g_hotkey_cache_ns = now_ns;
+        g_hotkey_cache_valid = true;
+    }
+
+    struct space_symbolic_hotkey entry = g_hotkey_cache[idx];
+    pthread_mutex_unlock(&g_hotkey_cache_lock);
+
+    if (!entry.available) return false;
+    *key_out = entry.key;
+    *flags_out = entry.flags;
+    return true;
+}
+
+static void space_manager_finish_rsp(FILE *rsp, bool ok)
+{
+    if (!rsp) return;
+    if (!ok) {
+        fprintf(rsp, "%sthe native desktop shortcut did not activate the requested space.\n", FAILURE_MESSAGE);
+    }
+    fflush(rsp);
+    fclose(rsp);
+}
+
+static void space_manager_wait_deferred_same_sid(uint32_t did, uint64_t sid, uint64_t deadline_ns, FILE *rsp)
+{
+    if (!rsp) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        bool activated = (display_space_id(did) == sid);
+        while (!activated) {
+            uint64_t cur_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (cur_ns >= deadline_ns) break;
+            uint64_t latest_gen = 0, latest_sid = 0;
+            space_manager_get_display_latest(did, &latest_gen, &latest_sid);
+            (void)latest_gen;
+            if (latest_sid != sid) break;
+            uint64_t rem_ns = deadline_ns - cur_ns;
+            uint64_t slice_us = rem_ns > 10ULL * NSEC_PER_MSEC ? 10000ULL : (rem_ns / 1000ULL);
+            if (slice_us == 0) {
+                activated = (display_space_id(did) == sid);
+                break;
+            }
+            usleep((useconds_t)slice_us);
+            activated = (display_space_id(did) == sid);
+        }
+        space_manager_finish_rsp(rsp, activated);
+    });
+}
+
+static void space_manager_schedule_settle(uint32_t did, uint64_t sid, uint32_t target_wid, uint64_t gen, uint64_t settle_ns)
+{
+    struct space_focus_settle_ctx *settle = calloc(1, sizeof(*settle));
+    if (!settle) return;
+    settle->did = did;
+    settle->sid = sid;
+    settle->target_wid = target_wid;
+    settle->gen = gen;
+
+    if (settle_ns == 0) {
+        event_loop_post(&g_event_loop, SPACE_FOCUS_SETTLE, settle, 0);
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)settle_ns), dispatch_get_main_queue(), ^{
+            event_loop_post(&g_event_loop, SPACE_FOCUS_SETTLE, settle, 0);
+        });
+    }
+}
+
+static enum space_op_error space_manager_focus_space_using_keyboard(uint32_t did, uint64_t sid, uint32_t target_wid, FILE *rsp, bool *deferred_rsp)
 {
     if (display_space_id(did) == sid) {
-        display_manager_focus_display(did, sid);
+        if (!target_wid) {
+            atomic_store_explicit(&g_last_manual_space_switch_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), memory_order_release);
+        }
+        uint64_t gen = atomic_fetch_add_explicit(&g_space_switch_gen, 1, memory_order_release) + 1;
+        space_manager_record_display_gen(did, gen, sid);
+        if (target_wid) {
+            struct window *target_win = window_manager_find_window(&g_window_manager, target_wid);
+            if (target_win && target_win->application && !window_check_flag(target_win, WINDOW_MINIMIZE) && window_space(target_win->id) == sid) {
+                window_manager_focus_window_with_raise(&target_win->application->psn, target_win->id, target_win->ref);
+                display_manager_set_active_display_id(did);
+            } else {
+                display_manager_focus_display(did, sid);
+            }
+        } else {
+            display_manager_focus_display(did, sid);
+        }
         return SPACE_OP_ERROR_SUCCESS;
     }
+
     int number = space_manager_native_desktop_number(sid);
     if (number < 1 || number > 9) return SPACE_OP_ERROR_INVALID_TYPE;
-    // Read the actual enabled macOS shortcut; preserve user-customized keys.
-    CFPreferencesAppSynchronize(CFSTR("com.apple.symbolichotkeys"));
-    CFPropertyListRef prefs = CFPreferencesCopyAppValue(CFSTR("AppleSymbolicHotKeys"), CFSTR("com.apple.symbolichotkeys"));
-    NSDictionary *hotkeys = (NSDictionary *)prefs;
-    NSDictionary *shortcut = [hotkeys isKindOfClass:[NSDictionary class]] ? hotkeys[[NSString stringWithFormat:@"%d", 117 + number]] : nil;
-    NSArray *parameters = shortcut[@"value"][@"parameters"];
-    bool available = [shortcut[@"enabled"] boolValue] && [parameters isKindOfClass:[NSArray class]] && parameters.count == 3;
-    CGKeyCode key = available ? [parameters[1] unsignedShortValue] : 0;
-    CGEventFlags flags = available ? [parameters[2] unsignedLongLongValue] : 0;
-    if (prefs) CFRelease(prefs);
-    if (!available) return SPACE_OP_ERROR_NATIVE_SHORTCUT;
+
+    CGKeyCode key = 0;
+    CGEventFlags flags = 0;
+    if (!space_manager_lookup_desktop_hotkey(number, &key, &flags)) return SPACE_OP_ERROR_NATIVE_SHORTCUT;
+
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     if (!source) return SPACE_OP_ERROR_FOCUS_FAILED;
     CGEventRef down = CGEventCreateKeyboardEvent(source, key, true);
@@ -967,26 +1210,114 @@ static enum space_op_error space_manager_focus_space_using_keyboard(uint32_t did
         if (up) CFRelease(up);
         return SPACE_OP_ERROR_FOCUS_FAILED;
     }
-    uint32_t previous_did = display_manager_active_display_id();
-    uint64_t previous_sid = display_space_id(previous_did);
-    display_manager_focus_display(did, display_space_id(did));
-    CGEventRef events[] = { down, up };
-    for (int i = 0; i < 2; ++i) {
-        CGEventSetFlags(events[i], flags);
-        // Bypass our Caps handler while the physical Caps key is held.
-        CGEventSetIntegerValueField(events[i], kCGEventSourceUserData, 0x59414241);
-        CGEventPost(kCGHIDEventTap, events[i]);
-        CFRelease(events[i]);
+
+    CGEventSetFlags(down, flags);
+    CGEventSetFlags(up, flags);
+    // Bypass our Caps handler while the physical Caps key is held.
+    CGEventSetIntegerValueField(down, kCGEventSourceUserData, 0x59414241);
+    CGEventSetIntegerValueField(up, kCGEventSourceUserData, 0x59414241);
+
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        g_space_focus_queue = dispatch_queue_create("yabai.space-focus", DISPATCH_QUEUE_SERIAL);
+    });
+
+    uint64_t enqueue_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t deadline_ns = enqueue_ns + 1500ULL * NSEC_PER_MSEC;
+    uint64_t gen = atomic_fetch_add_explicit(&g_space_switch_gen, 1, memory_order_release) + 1;
+    space_manager_record_display_gen(did, gen, sid);
+    if (!target_wid) {
+        atomic_store_explicit(&g_last_manual_space_switch_ns, enqueue_ns, memory_order_release);
     }
-    // This runs on the IPC worker. Dock completes the native transition while
-    // the main event tap remains responsive; never return a false success.
-    for (int wait = 0; display_space_id(did) != sid && wait < 150; ++wait) usleep(10000);
-    if (display_space_id(did) == sid) {
-        display_manager_focus_display(did, sid);
-        return SPACE_OP_ERROR_SUCCESS;
-    }
-    if (previous_did != did) display_manager_focus_display(previous_did, previous_sid);
-    return SPACE_OP_ERROR_FOCUS_FAILED;
+    if (deferred_rsp && rsp) *deferred_rsp = true;
+
+    dispatch_async(g_space_focus_queue, ^{
+        uint64_t last_post_ns = space_manager_queue_last_post_ns(did);
+        uint64_t guard_ns = 200ULL * NSEC_PER_MSEC;
+
+        for (;;) {
+            uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t latest_gen = 0, latest_sid = 0;
+            space_manager_get_display_latest(did, &latest_gen, &latest_sid);
+            enum space_switch_action act = space_manager_evaluate_request(
+                display_space_id(did), sid, rsp != NULL, gen,
+                atomic_load_explicit(&g_space_switch_gen, memory_order_acquire),
+                latest_gen, latest_sid);
+
+            if (act == SPACE_SWITCH_ALREADY_ACTIVE) {
+                CFRelease(down);
+                CFRelease(up);
+                space_manager_finish_rsp(rsp, true);
+                if (gen == atomic_load_explicit(&g_space_switch_gen, memory_order_acquire)) {
+                    space_manager_schedule_settle(did, sid, target_wid, gen, 0);
+                }
+                return;
+            }
+            if (act == SPACE_SWITCH_DEFER_SAME_SID) {
+                CFRelease(down);
+                CFRelease(up);
+                space_manager_wait_deferred_same_sid(did, sid, deadline_ns, rsp);
+                return;
+            }
+            if (act == SPACE_SWITCH_ABORT || now_ns >= deadline_ns) {
+                CFRelease(down);
+                CFRelease(up);
+                space_manager_finish_rsp(rsp, display_space_id(did) == sid);
+                return;
+            }
+
+            if (!last_post_ns || now_ns < last_post_ns || (now_ns - last_post_ns) >= guard_ns) {
+                break;
+            }
+
+            uint64_t remain_ns = guard_ns - (now_ns - last_post_ns);
+            uint64_t budget_ns = deadline_ns - now_ns;
+            uint64_t wait_ns = remain_ns < budget_ns ? remain_ns : budget_ns;
+            uint64_t slice_us = wait_ns > 10ULL * NSEC_PER_MSEC ? 10000ULL : (wait_ns / 1000ULL);
+            if (slice_us == 0) slice_us = 1;
+            usleep((useconds_t)slice_us);
+        }
+
+        uint64_t post_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        space_manager_queue_set_last_post_ns(did, post_ns);
+
+        CGEventPost(kCGHIDEventTap, down);
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(down);
+        CFRelease(up);
+
+        bool activated = (display_space_id(did) == sid);
+        while (!activated) {
+            uint64_t cur_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (cur_ns >= deadline_ns) break;
+            uint64_t latest_gen = 0, latest_sid = 0;
+            space_manager_get_display_latest(did, &latest_gen, &latest_sid);
+            if (latest_gen != gen && latest_sid != sid) break;
+            uint64_t rem_ns = deadline_ns - cur_ns;
+            uint64_t slice_us = rem_ns > 10ULL * NSEC_PER_MSEC ? 10000ULL : (rem_ns / 1000ULL);
+            if (slice_us == 0) {
+                activated = (display_space_id(did) == sid);
+                break;
+            }
+            usleep((useconds_t)slice_us);
+            activated = (display_space_id(did) == sid);
+        }
+
+        space_manager_finish_rsp(rsp, activated);
+
+        if (!activated) return;
+        if (gen != atomic_load_explicit(&g_space_switch_gen, memory_order_acquire)) return;
+
+        uint64_t elapsed_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - post_ns;
+        uint64_t target_settle_ns = 300ULL * NSEC_PER_MSEC;
+        uint64_t max_post_flip_ns = 220ULL * NSEC_PER_MSEC;
+        uint64_t settle_ns = elapsed_ns < target_settle_ns ? (target_settle_ns - elapsed_ns) : 0;
+        if (settle_ns > max_post_flip_ns) settle_ns = max_post_flip_ns;
+
+        space_manager_schedule_settle(did, sid, target_wid, gen, settle_ns);
+    });
+
+    return SPACE_OP_ERROR_SUCCESS;
 }
 
 #pragma clang diagnostic push
@@ -1049,35 +1380,56 @@ bool space_manager_focus_space_using_gesture(uint32_t new_did, uint64_t new_sid)
 }
 #pragma clang diagnostic pop
 
-enum space_op_error space_manager_focus_space(uint64_t sid)
+enum space_op_error space_manager_focus_space_ex(uint64_t sid, uint32_t target_wid, FILE *rsp, bool *deferred_rsp)
 {
+    if (deferred_rsp) *deferred_rsp = false;
+
     bool is_in_mc = mission_control_is_active();
     if (is_in_mc) return SPACE_OP_ERROR_IN_MISSION_CONTROL;
 
     uint64_t cur_sid = space_manager_active_space();
-    if (cur_sid == sid) return SPACE_OP_ERROR_SAME_SPACE;
+    if (cur_sid == sid && !target_wid) return SPACE_OP_ERROR_SAME_SPACE;
 
     uint32_t cur_did = space_display_id(cur_sid);
     uint32_t new_did = space_display_id(sid);
+    if (!new_did) return SPACE_OP_ERROR_FOCUS_FAILED;
     bool focus_display = cur_did != new_did;
 
     bool is_animating = display_manager_display_is_animating(new_did);
     if (is_animating) return SPACE_OP_ERROR_DISPLAY_IS_ANIMATING;
 
     if (scripting_addition_focus_space(sid)) {
-        if (focus_display) {
+        if (target_wid) {
+            struct window *target_win = window_manager_find_window(&g_window_manager, target_wid);
+            if (target_win && target_win->application && !window_check_flag(target_win, WINDOW_MINIMIZE) && window_space(target_win->id) == sid) {
+                window_manager_focus_window_with_raise(&target_win->application->psn, target_win->id, target_win->ref);
+                display_manager_set_active_display_id(new_did);
+            } else if (focus_display) {
+                display_manager_focus_display(new_did, sid);
+            }
+        } else if (focus_display) {
             display_manager_focus_display(new_did, sid);
         }
     } else {
-        NSOperatingSystemVersion version = [[NSProcessInfo processInfo] operatingSystemVersion];
-        if (version.majorVersion >= 27) {
-            return space_manager_focus_space_using_keyboard(new_did, sid);
+        if (workspace_macos_version_at_least(27, 0)) {
+            return space_manager_focus_space_using_keyboard(new_did, sid, target_wid, rsp, deferred_rsp);
         } else if (!space_manager_focus_space_using_gesture(new_did, sid)) {
             return SPACE_OP_ERROR_FOCUS_FAILED;
+        } else if (target_wid) {
+            struct window *target_win = window_manager_find_window(&g_window_manager, target_wid);
+            if (target_win && target_win->application && !window_check_flag(target_win, WINDOW_MINIMIZE) && window_space(target_win->id) == sid) {
+                window_manager_focus_window_with_raise(&target_win->application->psn, target_win->id, target_win->ref);
+                display_manager_set_active_display_id(new_did);
+            }
         }
     }
 
     return SPACE_OP_ERROR_SUCCESS;
+}
+
+enum space_op_error space_manager_focus_space(uint64_t sid)
+{
+    return space_manager_focus_space_ex(sid, 0, NULL, NULL);
 }
 
 enum space_op_error space_manager_switch_space(uint64_t sid)

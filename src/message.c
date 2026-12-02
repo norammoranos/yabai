@@ -1759,9 +1759,11 @@ static void handle_domain_display(FILE *rsp, struct token domain, char *message)
     }
 }
 
-static void handle_domain_space(FILE *rsp, struct token domain, char *message)
+static void handle_domain_space(FILE *rsp, struct token domain, char *message, bool *deferred_rsp)
 {
     TIME_FUNCTION;
+
+    if (deferred_rsp) *deferred_rsp = false;
 
     struct token command;
     uint64_t acting_sid = space_manager_active_space();
@@ -1783,7 +1785,12 @@ static void handle_domain_space(FILE *rsp, struct token domain, char *message)
         if (token_equals(command, COMMAND_SPACE_FOCUS)) {
             struct selector selector = parse_space_selector(rsp, &message, acting_sid, false);
             if (selector.did_parse && selector.sid) {
-                enum space_op_error result = space_manager_focus_space(selector.sid);
+                bool local_deferred = false;
+                enum space_op_error result = space_manager_focus_space_ex(selector.sid, 0, rsp, &local_deferred);
+                if (local_deferred) {
+                    if (deferred_rsp) *deferred_rsp = true;
+                    return;
+                }
                 if (result == SPACE_OP_ERROR_SAME_SPACE) {
                     daemon_fail(rsp, "cannot focus an already focused space.\n");
                 } else if (result == SPACE_OP_ERROR_DISPLAY_IS_ANIMATING) {
@@ -2985,15 +2992,16 @@ static void handle_domain_signal(FILE *rsp, struct token domain, char *message)
     }
 }
 
-void handle_message(FILE *rsp, char *message)
+bool handle_message(FILE *rsp, char *message)
 {
+    bool deferred_rsp = false;
     struct token domain = get_token(&message);
     if (token_equals(domain, DOMAIN_CONFIG)) {
         handle_domain_config(rsp, domain, message);
     } else if (token_equals(domain, DOMAIN_DISPLAY)) {
         handle_domain_display(rsp, domain, message);
     } else if (token_equals(domain, DOMAIN_SPACE)) {
-        handle_domain_space(rsp, domain, message);
+        handle_domain_space(rsp, domain, message, &deferred_rsp);
     } else if (token_equals(domain, DOMAIN_WINDOW)) {
         handle_domain_window(rsp, domain, message);
     } else if (token_equals(domain, DOMAIN_QUERY)) {
@@ -3005,6 +3013,7 @@ void handle_message(FILE *rsp, char *message)
     } else {
         daemon_fail(rsp, "unknown domain '%.*s'\n", domain.length, domain.text);
     }
+    return deferred_rsp;
 }
 
 #pragma clang diagnostic push

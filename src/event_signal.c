@@ -57,18 +57,50 @@ static bool event_signal_filter(struct event_signal *es, struct signal *signal)
     }
 }
 
+extern char **environ;
+
+static bool event_signal_env_collides(const char *entry, struct event_signal *es)
+{
+    for (int i = 0; i < 4; ++i) {
+        if (!es->arg_name[i]) continue;
+        size_t len = strlen(es->arg_name[i]);
+        if (strncmp(entry, es->arg_name[i], len) == 0 && entry[len] == '=') {
+            return true;
+        }
+    }
+    return false;
+}
+
 void event_signal_flush(void)
 {
     if (!g_signal_storage.used) return;
 
-    pid_t pid = fork();
-    if (pid) {
-        g_signal_storage.used = 0;
-        return;
-    }
-
     int size  = sizeof(struct event_signal);
     int count = g_signal_storage.used / size;
+
+    int base_env_count = 0;
+    if (environ) {
+        while (environ[base_env_count]) ++base_env_count;
+    }
+
+    posix_spawnattr_t attr;
+    bool has_attr = posix_spawnattr_init(&attr) == 0;
+
+    posix_spawn_file_actions_t actions;
+    bool has_actions = posix_spawn_file_actions_init(&actions) == 0;
+    if (has_attr && has_actions) {
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    }
+    if (has_actions) {
+        int std_fds[3] = { STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO };
+        for (int i = 0; i < 3; ++i) {
+            if (fcntl(std_fds[i], F_GETFD) != -1) {
+                posix_spawn_file_actions_addinherit_np(&actions, std_fds[i]);
+            } else {
+                posix_spawn_file_actions_addopen(&actions, std_fds[i], "/dev/null", i == 0 ? O_RDONLY : O_WRONLY, 0);
+            }
+        }
+    }
 
     for (int i = 0; i < count; ++i) {
         struct event_signal *es = g_signal_storage.memory + (i * size);
@@ -76,24 +108,47 @@ void event_signal_flush(void)
         int signal_count = buf_len(g_signal_event[es->type]);
         debug("%s: transmitting %s to %d subscriber(s)\n", __FUNCTION__, signal_type_str[es->type], signal_count);
 
+        char **envp = NULL;
         for (int j = 0; j < signal_count; ++j) {
             struct signal *signal = &g_signal_event[es->type][j];
             if (event_signal_filter(es, signal)) continue;
 
-            int pid = fork();
-            if (pid) continue;
+            if (!envp) {
+                envp = ts_alloc_list(char *, base_env_count + 5);
+                int env_idx = 0;
 
-            if (es->arg_name[0]) setenv(es->arg_name[0], es->arg_value[0], 1);
-            if (es->arg_name[1]) setenv(es->arg_name[1], es->arg_value[1], 1);
-            if (es->arg_name[2]) setenv(es->arg_name[2], es->arg_value[2], 1);
-            if (es->arg_name[3]) setenv(es->arg_name[3], es->arg_value[3], 1);
+                for (int k = 0; k < base_env_count; ++k) {
+                    if (!event_signal_env_collides(environ[k], es)) {
+                        envp[env_idx++] = environ[k];
+                    }
+                }
 
-            char *exec[] = { "/usr/bin/env", "sh", "-c", signal->command, NULL};
-            exit(execvp(exec[0], exec));
+                for (int m = 0; m < 4; ++m) {
+                    if (!es->arg_name[m] || !es->arg_value[m]) continue;
+                    size_t len = strlen(es->arg_name[m]) + 1 + strlen(es->arg_value[m]) + 1;
+                    char *kv = ts_alloc_unaligned(len);
+                    snprintf(kv, len, "%s=%s", es->arg_name[m], es->arg_value[m]);
+                    envp[env_idx++] = kv;
+                }
+
+                envp[env_idx] = NULL;
+            }
+
+            char *exec[] = { "/usr/bin/env", "sh", "-c", signal->command, NULL };
+            pid_t pid = 0;
+            int rc = posix_spawn(&pid, exec[0],
+                                 has_actions ? &actions : NULL,
+                                 has_attr ? &attr : NULL,
+                                 exec, envp);
+            if (rc != 0) {
+                debug("%s: posix_spawn failed (%d) for %s\n", __FUNCTION__, rc, signal_type_str[es->type]);
+            }
         }
     }
 
-    exit(EXIT_SUCCESS);
+    if (has_actions) posix_spawn_file_actions_destroy(&actions);
+    if (has_attr) posix_spawnattr_destroy(&attr);
+    g_signal_storage.used = 0;
 }
 
 void event_signal_push(enum signal_type type, void *context)

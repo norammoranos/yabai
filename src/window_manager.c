@@ -276,6 +276,7 @@ bool window_manager_should_manage_window(struct window *window)
     if (window_is_sticky(window->id))               return false;
     if (window_check_flag(window, WINDOW_MINIMIZE)) return false;
     if (window->application->is_hidden)             return false;
+    if (window_ordering_state(window->id) == 0)     return false;
 
     return (window_is_standard(window) && window_level_is_standard(window) && window_can_move(window)) || window_check_rule_flag(window, WINDOW_RULE_MANAGED);
 }
@@ -283,6 +284,27 @@ bool window_manager_should_manage_window(struct window *window)
 struct view *window_manager_find_managed_window(struct window_manager *wm, struct window *window)
 {
     return table_find(&wm->managed_window, &window->id);
+}
+
+int window_manager_reconcile_window_visibility(struct space_manager *sm, struct window_manager *wm, struct window *window)
+{
+    int ordered = window_ordering_state(window->id);
+    if (ordered < 0) return ordered; // Do not discard a tile on a transient query error.
+
+    struct view *view = window_manager_find_managed_window(wm, window);
+    if (!ordered && view) {
+        space_manager_untile_window(view, window);
+        window_manager_remove_managed_window(wm, window->id);
+        window_manager_adjust_layer(window, LAYER_NORMAL);
+        window_manager_purify_window(wm, window);
+    } else if (ordered && !view && !window_check_flag(window, WINDOW_FULLSCREEN) && window_manager_should_manage_window(window)) {
+        uint64_t sid = window_space(window->id);
+        if (!sid || !space_is_user(sid)) return ordered;
+        view = space_manager_tile_window_on_space(sm, window, sid);
+        window_manager_add_managed_window(wm, window, view);
+    }
+
+    return ordered;
 }
 
 void window_manager_remove_managed_window(struct window_manager *wm, uint32_t wid)
@@ -1686,12 +1708,16 @@ bool window_manager_add_existing_application_windows(struct space_manager *sm, s
 
                     memcpy(data+0xc, &element_id, sizeof(uint64_t));
                     AXUIElementRef element_ref = _AXUIElementCreateWithRemoteToken(data_ref);
+                    if (!element_ref) continue;
+
+                    AXUIElementSetMessagingTimeout(element_ref, 0.05);
 
                     const void *role = NULL;
                     AXUIElementCopyAttributeValue(element_ref, kAXRoleAttribute, &role);
 
+                    bool retained_by_window = false;
                     if (role) {
-                        if (CFEqual(role, kAXWindowRole)) {
+                        if (CFGetTypeID(role) == CFStringGetTypeID() && CFEqual(role, kAXWindowRole)) {
                             uint32_t element_wid = ax_window_id(element_ref);
                             bool matched = false;
 
@@ -1707,12 +1733,15 @@ bool window_manager_add_existing_application_windows(struct space_manager *sm, s
 
                             if (matched) {
                                 window_manager_create_and_add_window(sm, wm, application, element_ref, element_wid, false);
-                            } else {
-                                CFRelease(element_ref);
+                                retained_by_window = true;
                             }
                         }
 
                         CFRelease(role);
+                    }
+
+                    if (!retained_by_window) {
+                        CFRelease(element_ref);
                     }
                 }
 
@@ -2271,12 +2300,8 @@ void window_manager_wait_for_native_fullscreen_transition(struct window *window)
 {
     TIME_FUNCTION;
 
-    if (workspace_is_macos_monterey() ||
-        workspace_is_macos_ventura() ||
-        workspace_is_macos_sonoma() ||
-        workspace_is_macos_sequoia() ||
-        workspace_is_macos_tahoe()) {
-        while (!space_is_user(space_manager_active_space())) {
+    if (workspace_macos_version_at_least(12, 0)) {
+        for (int wait = 0; !space_is_user(space_manager_active_space()) && wait < 30; ++wait) {
 
             //
             // NOTE(asmvik): Window has exited native-fullscreen mode.
@@ -2291,7 +2316,7 @@ void window_manager_wait_for_native_fullscreen_transition(struct window *window)
     } else {
         uint32_t did = window_display_id(window->id);
 
-        do {
+        for (int wait = 0; wait == 0 || (display_manager_display_is_animating(did) && wait < 30); ++wait) {
 
             //
             // NOTE(asmvik): Window has exited native-fullscreen mode.
@@ -2300,7 +2325,7 @@ void window_manager_wait_for_native_fullscreen_transition(struct window *window)
             //
 
             usleep(100000);
-        } while (display_manager_display_is_animating(did));
+        }
     }
 }
 
@@ -2562,6 +2587,8 @@ static void window_manager_validate_windows_on_space(struct window_manager *wm, 
                 break;
             }
         }
+
+        if (found && window_ordering_state(view_window_list[i]) == 0) found = false;
 
         if (!found) {
             struct window *window = window_manager_find_window(wm, view_window_list[i]);

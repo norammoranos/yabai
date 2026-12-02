@@ -6,9 +6,12 @@ bool display_manager_query_displays(FILE *rsp, uint64_t flags)
 {
     TIME_FUNCTION;
 
-    int count;
+    int count = 0;
     uint32_t *display_list = display_manager_active_display_list(&count);
-    if (!display_list) return false;
+    if (!display_list) {
+        fprintf(rsp, "[]\n");
+        return count == 0;
+    }
 
     fprintf(rsp, "[");
     for (int i = 0; i < count; ++i) {
@@ -96,7 +99,7 @@ CFStringRef display_manager_active_display_uuid(void)
 uint32_t display_manager_active_display_id(void)
 {
     CFStringRef uuid = display_manager_active_display_uuid();
-    assert(uuid);
+    if (!uuid) return 0;
 
     uint32_t result = display_id(uuid);
     CFRelease(uuid);
@@ -359,7 +362,7 @@ bool display_manager_active_display_is_animating(void)
         workspace_is_macos_ventura())
     {
         CFStringRef uuid = display_manager_active_display_uuid();
-        assert(uuid);
+        if (!uuid) return false;
 
         bool result = SLSManagedDisplayIsAnimating(g_connection, uuid);
         CFRelease(uuid);
@@ -390,16 +393,21 @@ bool display_manager_display_is_animating(uint32_t did)
 
 int display_manager_active_display_count(void)
 {
-    uint32_t count;
-    CGGetActiveDisplayList(0, NULL, &count);
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(0, NULL, &count) != kCGErrorSuccess) return 0;
     return (int)count;
 }
 
 uint32_t *display_manager_active_display_list(int *count)
 {
+    *count = 0;
     int display_count = display_manager_active_display_count();
+    if (display_count <= 0) return NULL;
     uint32_t *result = ts_alloc_list(uint32_t, display_count);
-    CGGetActiveDisplayList(display_count, result, (uint32_t*)count);
+    if (CGGetActiveDisplayList(display_count, result, (uint32_t*)count) != kCGErrorSuccess || *count <= 0) {
+        *count = 0;
+        return NULL;
+    }
     return result;
 }
 
@@ -453,8 +461,14 @@ out:
 void display_manager_set_active_display_id(uint32_t did)
 {
     CFStringRef uuid = display_uuid(did);
+    if (!uuid) return;
     SLSSetActiveMenuBarDisplayIdentifier(g_connection, uuid, uuid);
     CFRelease(uuid);
+}
+
+static inline bool display_manager_empty_space_needs_click(uint64_t active_space, uint64_t target_space, uint32_t current_did, uint32_t target_did)
+{
+    return (active_space != target_space) || (current_did != target_did);
 }
 
 #pragma clang diagnostic push
@@ -462,18 +476,33 @@ void display_manager_set_active_display_id(uint32_t did)
 void display_manager_focus_display(uint32_t did, uint64_t sid)
 {
     struct window *window = window_manager_find_window_on_space_by_rank_filtering_window(&g_window_manager, sid, 1, 0);
-    if (window) {
+    if (window && window->application) {
         window_manager_focus_window_with_raise(&window->application->psn, window->id, window->ref);
         window_manager_center_mouse(&g_window_manager, window);
         display_manager_set_active_display_id(did);
     } else {
-        CGPoint point = display_center(did);
-        CGWarpMouseCursorPosition(point);
+        CGPoint saved_cursor = {0};
+        bool have_cursor = SLSGetCurrentCursorLocation(g_connection, &saved_cursor) == kCGErrorSuccess;
         display_manager_set_active_display_id(did);
 
-        if (space_manager_active_space() != display_space_id(did)) {
+        uint64_t target_space = display_space_id(did);
+        bool needs_click = display_manager_empty_space_needs_click(
+            space_manager_active_space(), target_space, g_display_manager.current_display_id, did);
+        if (needs_click) {
+            bool click_at_cursor = !g_window_manager.enable_mff && have_cursor
+                && CGRectContainsPoint(display_bounds_constrained(did, false), saved_cursor)
+                && !window_manager_find_window_at_point(&g_window_manager, saved_cursor);
+            CGPoint point = click_at_cursor ? saved_cursor : display_center(did);
+            if (!click_at_cursor) {
+                CGWarpMouseCursorPosition(point);
+            }
             CGPostMouseEvent(point, false, 1, true);
             CGPostMouseEvent(point, false, 1, false);
+            if (!click_at_cursor && !g_window_manager.enable_mff && have_cursor) {
+                CGWarpMouseCursorPosition(saved_cursor);
+            }
+        } else if (g_window_manager.enable_mff) {
+            CGWarpMouseCursorPosition(display_center(did));
         }
     }
 }

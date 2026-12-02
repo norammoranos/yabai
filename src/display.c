@@ -64,6 +64,11 @@ void display_serialize(FILE *rsp, uint32_t did, uint64_t flags)
         if (did_output) fprintf(rsp, ",\n");
 
         CGRect frame = CGDisplayBounds(did);
+        if (CGRectIsNull(frame) ||
+            !isfinite(frame.origin.x) || !isfinite(frame.origin.y) ||
+            !isfinite(frame.size.width) || !isfinite(frame.size.height)) {
+            frame = CGRectZero;
+        }
         fprintf(rsp, "\t\"frame\":{\n\t\t\"x\":%.4f,\n\t\t\"y\":%.4f,\n\t\t\"w\":%.4f,\n\t\t\"h\":%.4f\n\t}", frame.origin.x, frame.origin.y, frame.size.width, frame.size.height);
         did_output = true;
     }
@@ -71,11 +76,11 @@ void display_serialize(FILE *rsp, uint32_t did, uint64_t flags)
     if (flags & DISPLAY_PROPERTY_SPACES) {
         if (did_output) fprintf(rsp, ",\n");
 
-        int count;
+        int count = 0;
         uint64_t *space_list = display_space_list(did, &count);
 
         fprintf(rsp, "\t\"spaces\":[");
-        if (space_list) {
+        if (space_list && count > 0) {
             int first_mci = space_manager_mission_control_index(space_list[0]);
             for (int i = 0; i < count; ++i) {
                 if (i < count - 1) {
