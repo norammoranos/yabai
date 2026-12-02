@@ -39,8 +39,26 @@ static struct {
 } g_dock_click;
 
 static _Atomic uint64_t g_dock_follow_seq;
-static pid_t g_dock_pending_pid;
-static uint64_t g_dock_pending_until_ns;
+static _Atomic uint64_t g_dock_click_gen = 0;
+static _Atomic bool g_dock_down_dispatched = false;
+static _Atomic bool g_dock_has_armed_click = false;
+static _Atomic pid_t g_dock_pending_pid;
+static _Atomic uint64_t g_dock_pending_until_ns;
+
+static dispatch_queue_t dock_follow_ax_queue(void)
+{
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("yabai.dock-follow-ax", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
+
+static inline bool dock_follow_click_gen_is_current(uint64_t gen)
+{
+    return gen != 0 && gen == atomic_load_explicit(&g_dock_click_gen, memory_order_acquire);
+}
 
 static bool dock_follow_enabled(void)
 {
@@ -111,7 +129,7 @@ static bool dock_follow_should_switch(uint64_t target_sid, bool target_fullscree
     return now_ns > last_manual_switch_ns && (now_ns - last_manual_switch_ns) > 700ULL * NSEC_PER_MSEC;
 }
 
-static void dock_follow_mouse_reset(void)
+static void dock_follow_mouse_reset_internal(void)
 {
     g_dock_click.armed = false;
     g_dock_click.down_ts = 0;
@@ -121,6 +139,20 @@ static void dock_follow_mouse_reset(void)
     g_dock_click.bundle_url = nil;
     [g_dock_click.title release];
     g_dock_click.title = nil;
+    atomic_store_explicit(&g_dock_has_armed_click, false, memory_order_release);
+}
+
+static void dock_follow_mouse_reset(void)
+{
+    atomic_fetch_add_explicit(&g_dock_click_gen, 1, memory_order_acq_rel);
+    bool had_pending = atomic_exchange_explicit(&g_dock_down_dispatched, false, memory_order_acq_rel);
+    if (had_pending || atomic_load_explicit(&g_dock_has_armed_click, memory_order_acquire)) {
+        dispatch_async(dock_follow_ax_queue(), ^{
+            @autoreleasepool {
+                dock_follow_mouse_reset_internal();
+            }
+        });
+    }
 }
 
 static CGRect dock_follow_expanded_dock_rect(CGRect dock_rect, int orientation)
@@ -172,84 +204,107 @@ static bool dock_follow_element_is_app_item(AXUIElementRef element)
 
 static void dock_follow_mouse_down(CGPoint point, CGEventRef event)
 {
-    @autoreleasepool {
-        dock_follow_mouse_reset();
-        if (!dock_follow_enabled()) return;
-        if (CGEventGetType(event) != kCGEventLeftMouseDown) return;
-
-        CGEventFlags modifiers = kCGEventFlagMaskAlternate | kCGEventFlagMaskShift
-                               | kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn;
-        if (CGEventGetFlags(event) & modifiers) return;
-        if (!dock_follow_point_in_dock(point)) return;
-
-        pid_t dock_pid = workspace_get_dock_pid();
-        if (!dock_pid) return;
-
-        AXUIElementRef dock_app = AXUIElementCreateApplication(dock_pid);
-        if (!dock_app) return;
-        AXUIElementSetMessagingTimeout(dock_app, 0.10);
-
-        AXUIElementRef hit = NULL;
-        AXError err = AXUIElementCopyElementAtPosition(dock_app, point.x, point.y, &hit);
-        CFRelease(dock_app);
-        if (err != kAXErrorSuccess || !hit) return;
-
-        AXUIElementSetMessagingTimeout(hit, 0.10);
-        AXUIElementRef item = NULL;
-        if (dock_follow_element_is_app_item(hit)) {
-            item = (AXUIElementRef)CFRetain(hit);
-        } else {
-            CFTypeRef parent = NULL;
-            if (AXUIElementCopyAttributeValue(hit, kAXParentAttribute, &parent) == kAXErrorSuccess && parent) {
-                if (CFGetTypeID(parent) == AXUIElementGetTypeID()) {
-                    AXUIElementSetMessagingTimeout((AXUIElementRef)parent, 0.10);
-                    if (dock_follow_element_is_app_item((AXUIElementRef)parent)) {
-                        item = (AXUIElementRef)CFRetain(parent);
-                    }
-                }
-                CFRelease(parent);
-            }
-        }
-        CFRelease(hit);
-        if (!item) return;
-
-        NSURL *app_url = nil;
-        NSString *bundle_id = nil;
-        NSString *title = nil;
-
-        CFTypeRef url_ref = NULL;
-        if (AXUIElementCopyAttributeValue(item, kAXURLAttribute, &url_ref) == kAXErrorSuccess && url_ref) {
-            if (CFGetTypeID(url_ref) == CFURLGetTypeID()) {
-                app_url = [(NSURL *)url_ref copy];
-            } else if (CFGetTypeID(url_ref) == CFStringGetTypeID()) {
-                NSURL *parsed = [NSURL URLWithString:(NSString *)url_ref];
-                if (parsed) app_url = [parsed copy];
-            }
-            CFRelease(url_ref);
-        }
-
-        if (app_url) {
-            NSBundle *bundle = [NSBundle bundleWithURL:app_url];
-            if (bundle.bundleIdentifier) bundle_id = [bundle.bundleIdentifier copy];
-        }
-
-        CFTypeRef title_ref = NULL;
-        if (AXUIElementCopyAttributeValue(item, kAXTitleAttribute, &title_ref) == kAXErrorSuccess && title_ref) {
-            if (CFGetTypeID(title_ref) == CFStringGetTypeID()) {
-                title = [(NSString *)title_ref copy];
-            }
-            CFRelease(title_ref);
-        }
-        CFRelease(item);
-
-        if (!bundle_id && !app_url && !title) return;
-
-        g_dock_click.armed = true;
-        g_dock_click.down_ts = CGEventGetTimestamp(event);
-        g_dock_click.bundle_id = bundle_id;
-        g_dock_click.bundle_url = app_url;
-        g_dock_click.title = title;
+    if (!dock_follow_enabled() || !event || CGEventGetType(event) != kCGEventLeftMouseDown) {
+        atomic_store_explicit(&g_dock_down_dispatched, false, memory_order_release);
+        return;
     }
+
+    CGEventFlags modifiers = kCGEventFlagMaskAlternate | kCGEventFlagMaskShift
+                           | kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn;
+    if (CGEventGetFlags(event) & modifiers) {
+        atomic_store_explicit(&g_dock_down_dispatched, false, memory_order_release);
+        return;
+    }
+    if (!dock_follow_point_in_dock(point)) {
+        atomic_store_explicit(&g_dock_down_dispatched, false, memory_order_release);
+        return;
+    }
+
+    uint64_t down_ts = CGEventGetTimestamp(event);
+    uint64_t gen = atomic_fetch_add_explicit(&g_dock_click_gen, 1, memory_order_acq_rel) + 1;
+    atomic_store_explicit(&g_dock_down_dispatched, true, memory_order_release);
+
+    dispatch_async(dock_follow_ax_queue(), ^{
+        @autoreleasepool {
+            dock_follow_mouse_reset_internal();
+            if (!dock_follow_click_gen_is_current(gen)) return;
+
+            pid_t dock_pid = workspace_get_dock_pid();
+            if (!dock_pid) return;
+
+            AXUIElementRef dock_app = AXUIElementCreateApplication(dock_pid);
+            if (!dock_app) return;
+            AXUIElementSetMessagingTimeout(dock_app, 0.10);
+
+            AXUIElementRef hit = NULL;
+            AXError err = AXUIElementCopyElementAtPosition(dock_app, point.x, point.y, &hit);
+            CFRelease(dock_app);
+            if (err != kAXErrorSuccess || !hit) return;
+
+            AXUIElementSetMessagingTimeout(hit, 0.10);
+            AXUIElementRef item = NULL;
+            if (dock_follow_element_is_app_item(hit)) {
+                item = (AXUIElementRef)CFRetain(hit);
+            } else {
+                CFTypeRef parent = NULL;
+                if (AXUIElementCopyAttributeValue(hit, kAXParentAttribute, &parent) == kAXErrorSuccess && parent) {
+                    if (CFGetTypeID(parent) == AXUIElementGetTypeID()) {
+                        AXUIElementSetMessagingTimeout((AXUIElementRef)parent, 0.10);
+                        if (dock_follow_element_is_app_item((AXUIElementRef)parent)) {
+                            item = (AXUIElementRef)CFRetain(parent);
+                        }
+                    }
+                    CFRelease(parent);
+                }
+            }
+            CFRelease(hit);
+            if (!item) return;
+
+            NSURL *app_url = nil;
+            NSString *bundle_id = nil;
+            NSString *title = nil;
+
+            CFTypeRef url_ref = NULL;
+            if (AXUIElementCopyAttributeValue(item, kAXURLAttribute, &url_ref) == kAXErrorSuccess && url_ref) {
+                if (CFGetTypeID(url_ref) == CFURLGetTypeID()) {
+                    app_url = [(NSURL *)url_ref copy];
+                } else if (CFGetTypeID(url_ref) == CFStringGetTypeID()) {
+                    NSURL *parsed = [NSURL URLWithString:(NSString *)url_ref];
+                    if (parsed) app_url = [parsed copy];
+                }
+                CFRelease(url_ref);
+            }
+
+            if (app_url) {
+                NSBundle *bundle = [NSBundle bundleWithURL:app_url];
+                if (bundle.bundleIdentifier) bundle_id = [bundle.bundleIdentifier copy];
+            }
+
+            CFTypeRef title_ref = NULL;
+            if (AXUIElementCopyAttributeValue(item, kAXTitleAttribute, &title_ref) == kAXErrorSuccess && title_ref) {
+                if (CFGetTypeID(title_ref) == CFStringGetTypeID()) {
+                    title = [(NSString *)title_ref copy];
+                }
+                CFRelease(title_ref);
+            }
+            CFRelease(item);
+
+            if (!bundle_id && !app_url && !title) return;
+            if (!dock_follow_click_gen_is_current(gen)) {
+                [bundle_id release];
+                [app_url release];
+                [title release];
+                return;
+            }
+
+            g_dock_click.armed = true;
+            g_dock_click.down_ts = down_ts;
+            g_dock_click.bundle_id = bundle_id;
+            g_dock_click.bundle_url = app_url;
+            g_dock_click.title = title;
+            atomic_store_explicit(&g_dock_has_armed_click, true, memory_order_release);
+        }
+    });
 }
 
 static NSRunningApplication *dock_follow_find_running_app(NSString *bundle_id, NSURL *bundle_url, NSString *title)
@@ -286,55 +341,62 @@ static NSRunningApplication *dock_follow_find_running_app(NSString *bundle_id, N
 
 static void dock_follow_mouse_up(CGPoint point, CGEventRef event)
 {
-    @autoreleasepool {
-        bool armed = g_dock_click.armed;
-        uint64_t down_ts = g_dock_click.down_ts;
-        NSString *bundle_id = [g_dock_click.bundle_id retain];
-        NSURL *bundle_url = [g_dock_click.bundle_url retain];
-        NSString *title = [g_dock_click.title retain];
-        dock_follow_mouse_reset();
+    if (!dock_follow_enabled() || !event || CGEventGetType(event) != kCGEventLeftMouseUp) return;
+    if (!atomic_exchange_explicit(&g_dock_down_dispatched, false, memory_order_acq_rel)) return;
 
-        if (!armed || !dock_follow_enabled() || CGEventGetType(event) != kCGEventLeftMouseUp) goto out;
+    uint64_t up_ts = CGEventGetTimestamp(event);
+    CGEventFlags flags = CGEventGetFlags(event);
 
-        CGEventFlags modifiers = kCGEventFlagMaskAlternate | kCGEventFlagMaskShift
-                               | kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn;
-        uint64_t up_ts = CGEventGetTimestamp(event);
-        if ((CGEventGetFlags(event) & modifiers) || up_ts < down_ts || (up_ts - down_ts) > 5000000000ULL) goto out;
-        if (!dock_follow_point_in_dock(point)) goto out;
+    dispatch_async(dock_follow_ax_queue(), ^{
+        @autoreleasepool {
+            bool armed = g_dock_click.armed;
+            uint64_t down_ts = g_dock_click.down_ts;
+            NSString *bundle_id = [g_dock_click.bundle_id retain];
+            NSURL *bundle_url = [g_dock_click.bundle_url retain];
+            NSString *title = [g_dock_click.title retain];
+            dock_follow_mouse_reset_internal();
 
-        NSRunningApplication *app = dock_follow_find_running_app(bundle_id, bundle_url, title);
-        if (!app || app.terminated) goto out;
+            if (!armed || !dock_follow_enabled()) goto out;
 
-        pid_t pid = app.processIdentifier;
-        if (app.hidden) {
-            NSRunningApplication *retained_app = [app retain];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!retained_app.terminated) [retained_app unhide];
-                [retained_app release];
-            });
+            CGEventFlags modifiers = kCGEventFlagMaskAlternate | kCGEventFlagMaskShift
+                                   | kCGEventFlagMaskControl | kCGEventFlagMaskCommand | kCGEventFlagMaskSecondaryFn;
+            if ((flags & modifiers) || up_ts < down_ts || (up_ts - down_ts) > 5000000000ULL) goto out;
+            if (!dock_follow_point_in_dock(point)) goto out;
+
+            NSRunningApplication *app = dock_follow_find_running_app(bundle_id, bundle_url, title);
+            if (!app || app.terminated) goto out;
+
+            pid_t pid = app.processIdentifier;
+            if (app.hidden) {
+                NSRunningApplication *retained_app = [app retain];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!retained_app.terminated) [retained_app unhide];
+                    [retained_app release];
+                });
+            }
+
+            uint64_t trigger_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t seq = atomic_fetch_add_explicit(&g_dock_follow_seq, 1, memory_order_relaxed) + 1;
+            atomic_store_explicit(&g_dock_pending_pid, pid, memory_order_release);
+            atomic_store_explicit(&g_dock_pending_until_ns, trigger_ns + 400ULL * NSEC_PER_MSEC, memory_order_release);
+
+            struct dock_follow_request *req = calloc(1, sizeof(*req));
+            if (req) {
+                req->pid = pid;
+                req->from_dock_click = true;
+                req->trigger_ns = trigger_ns;
+                req->seq = seq;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 140ULL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    event_loop_post(&g_event_loop, DOCK_FOLLOW_CHECK, req, 0);
+                });
+            }
+
+        out:
+            [bundle_id release];
+            [bundle_url release];
+            [title release];
         }
-
-        uint64_t trigger_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        uint64_t seq = atomic_fetch_add_explicit(&g_dock_follow_seq, 1, memory_order_relaxed) + 1;
-        g_dock_pending_pid = pid;
-        g_dock_pending_until_ns = trigger_ns + 400ULL * NSEC_PER_MSEC;
-
-        struct dock_follow_request *req = calloc(1, sizeof(*req));
-        if (req) {
-            req->pid = pid;
-            req->from_dock_click = true;
-            req->trigger_ns = trigger_ns;
-            req->seq = seq;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 140ULL * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-                event_loop_post(&g_event_loop, DOCK_FOLLOW_CHECK, req, 0);
-            });
-        }
-
-    out:
-        [bundle_id release];
-        [bundle_url release];
-        [title release];
-    }
+    });
 }
 
 static struct dock_follow_candidate dock_follow_build_candidate(struct window *w)
@@ -367,7 +429,9 @@ static void dock_follow_application_front_switched(struct application *applicati
     if (!application || !dock_follow_enabled() || mission_control_is_active()) return;
 
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    if (g_dock_pending_pid == application->pid && now_ns < g_dock_pending_until_ns) return;
+    pid_t pending_pid = atomic_load_explicit(&g_dock_pending_pid, memory_order_acquire);
+    uint64_t pending_until = atomic_load_explicit(&g_dock_pending_until_ns, memory_order_acquire);
+    if (pending_pid == application->pid && now_ns < pending_until) return;
 
     uint64_t last_manual = space_manager_last_manual_switch_ns();
     if (last_manual && now_ns >= last_manual && (now_ns - last_manual) <= 700ULL * NSEC_PER_MSEC) return;

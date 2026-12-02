@@ -2481,6 +2481,20 @@ bool window_manager_toggle_scratchpad_window_by_label(struct window_manager *wm,
     return window ? window_manager_toggle_scratchpad_window(wm, window, 0) : false;
 }
 
+enum scratchpad_sip_action window_manager_scratchpad_sip_action(bool visible_space, bool is_minimized, int forced_mode)
+{
+    switch (forced_mode) {
+    case 1:  return SCRATCHPAD_SIP_HIDE;
+    case 2:  return SCRATCHPAD_SIP_SHOW_HERE;
+    case 3:  return SCRATCHPAD_SIP_MOVE_AND_SHOW;
+    default:
+        if (visible_space) {
+            return is_minimized ? SCRATCHPAD_SIP_SHOW_HERE : SCRATCHPAD_SIP_HIDE;
+        }
+        return SCRATCHPAD_SIP_MOVE_AND_SHOW;
+    }
+}
+
 bool window_manager_toggle_scratchpad_window(struct window_manager *wm, struct window *window, int forced_mode)
 {
     TIME_FUNCTION;
@@ -2490,6 +2504,71 @@ bool window_manager_toggle_scratchpad_window(struct window_manager *wm, struct w
 
     // TODO(asmvik): Both functions use the same underlying API and could be combined in a single function to reduce redundant work.
     bool visible_space = window_space(window->id) == sid || window_is_sticky(window->id);
+
+    if (!scripting_addition_is_installed()) {
+        bool is_minimized = window_check_flag(window, WINDOW_MINIMIZE) || window_is_minimized(window);
+        switch (window_manager_scratchpad_sip_action(visible_space, is_minimized, forced_mode)) {
+        case SCRATCHPAD_SIP_HIDE: {
+            struct window *next = window_manager_find_window_on_space_by_rank_filtering_window(wm, sid, 1, window->id);
+            if (next) {
+                window_manager_focus_window_with_raise(&next->application->psn, next->id, next->ref);
+            } else {
+                _SLPSSetFrontProcessWithOptions(&g_process_manager.finder_psn, 0, kCPSNoWindows);
+            }
+            if (AXUIElementSetAttributeValue(window->ref, kAXMinimizedAttribute, kCFBooleanTrue) == kAXErrorSuccess) {
+                window_set_flag(window, WINDOW_MINIMIZE);
+            }
+        } break;
+        case SCRATCHPAD_SIP_SHOW_HERE: {
+            if (AXUIElementSetAttributeValue(window->ref, kAXMinimizedAttribute, kCFBooleanFalse) == kAXErrorSuccess) {
+                window_clear_flag(window, WINDOW_MINIMIZE);
+            }
+            if (window->application) {
+                window_manager_focus_window_with_raise(&window->application->psn, window->id, window->ref);
+            }
+        } break;
+        case SCRATCHPAD_SIP_MOVE_AND_SHOW: {
+            uint32_t src_did = window_display_id(window->id);
+            if (is_minimized) {
+                if (AXUIElementSetAttributeValue(window->ref, kAXMinimizedAttribute, kCFBooleanFalse) == kAXErrorSuccess) {
+                    window_clear_flag(window, WINDOW_MINIMIZE);
+                }
+            }
+            if (window_space(window->id) != sid) {
+                space_manager_move_window_to_space(sid, window);
+            }
+            uint32_t dst_did = space_display_id(sid);
+            CGRect dst_bounds = dst_did ? display_bounds_constrained(dst_did, false) : CGRectZero;
+            if (dst_did && !CGRectIsEmpty(dst_bounds)) {
+                CGRect frame = window_ax_frame(window);
+                if (frame.size.width <= 0.0f || frame.size.height <= 0.0f) {
+                    frame = window->frame;
+                }
+                CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+                bool off_display = (src_did != dst_did) ||
+                                   (window_display_id(window->id) != dst_did) ||
+                                   !CGRectContainsPoint(dst_bounds, center);
+                if (off_display && frame.size.width > 0.0f && frame.size.height > 0.0f) {
+                    float target_x = dst_bounds.origin.x + (dst_bounds.size.width - frame.size.width) * 0.5f;
+                    float target_y = dst_bounds.origin.y + (dst_bounds.size.height - frame.size.height) * 0.5f;
+                    if (target_x < dst_bounds.origin.x) target_x = dst_bounds.origin.x;
+                    if (target_y < dst_bounds.origin.y) target_y = dst_bounds.origin.y;
+                    if (window->application && window->application->ref) {
+                        AX_ENHANCED_UI_WORKAROUND(window->application->ref, {
+                            window_manager_move_window(window, target_x, target_y);
+                        });
+                    } else {
+                        window_manager_move_window(window, target_x, target_y);
+                    }
+                }
+            }
+            if (window->application) {
+                window_manager_focus_window_with_raise(&window->application->psn, window->id, window->ref);
+            }
+        } break;
+        }
+        return true;
+    }
 
     uint8_t ordered_in = 0;
     SLSWindowIsOrderedIn(g_connection, window->id, &ordered_in);

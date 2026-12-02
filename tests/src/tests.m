@@ -98,7 +98,10 @@ typedef TEST_SIG(function);
     TEST_ENTRY(mt_fast_flick_forwards_lift_and_resets) \
     TEST_ENTRY(space_switch_deadline_and_same_sid_supersede) \
     TEST_ENTRY(display_empty_space_focus_needs_click) \
-    TEST_ENTRY(dock_follow_magnification_hit_rects)
+    TEST_ENTRY(dock_follow_magnification_hit_rects) \
+    TEST_ENTRY(space_selector_regular_slot_and_step) \
+    TEST_ENTRY(dock_follow_async_dispatch_guards) \
+    TEST_ENTRY(scratchpad_sip_action_and_keys)
 
 static struct {
     char *name;

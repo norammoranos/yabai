@@ -140,58 +140,12 @@ static void dc_command(NSArray *args)
     dispatch_async(dc_queue, ^{ @autoreleasepool { dc_request(args); } });
 }
 
-static CGPoint dc_cursor_point(void)
-{
-    CGEventRef event = CGEventCreate(NULL);
-    CGPoint point = CGEventGetLocation(event); CFRelease(event);
-    return point;
-}
-
-static NSNumber *dc_cursor_display_at(CGPoint point)
-{
-    // yabai indices are stable only within a queried snapshot, unlike CG IDs.
-    NSArray *displays = dc_request(@[@"query", @"--displays"]);
-    for (NSDictionary *display in displays) {
-        NSDictionary *f = display[@"frame"];
-        if (CGRectContainsPoint(CGRectMake([f[@"x"] doubleValue], [f[@"y"] doubleValue],
-                                          [f[@"w"] doubleValue], [f[@"h"] doubleValue]), point)) return display[@"index"];
-    }
-    return nil;
-}
-
-static NSArray *dc_local_spaces(NSArray *spaces, NSNumber *display)
-{
-    NSMutableArray *local = [NSMutableArray array];
-    for (NSDictionary *space in spaces)
-        if ([space[@"display"] isEqual:display] && ![space[@"is-native-fullscreen"] boolValue]) [local addObject:space];
-    [local sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"index"] compare:b[@"index"]]; }];
-    return local;
-}
-
-static NSArray *dc_regular_spaces(NSArray *spaces)
-{
-    NSMutableArray *regular = [NSMutableArray array];
-    for (NSDictionary *space in spaces)
-        if (![space[@"is-native-fullscreen"] boolValue]) [regular addObject:space];
-    [regular sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"index"] compare:b[@"index"]]; }];
-    return regular;
-}
-
 static void dc_space_step(BOOL backward)
 {
-    CGPoint point = dc_cursor_point();
     uint64_t gen = atomic_fetch_add_explicit(&dc_space_gen, 1, memory_order_relaxed) + 1;
     dispatch_async(dc_queue, ^{ @autoreleasepool {
         if (gen != atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) return;
-        NSNumber *display = dc_cursor_display_at(point);
-        NSArray *local = dc_local_spaces(dc_request(@[@"query", @"--spaces"]), display);
-        if (gen != atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) return;
-        NSInteger active = -1;
-        for (NSInteger i = 0; i < (NSInteger)local.count; ++i)
-            if ([local[i][@"is-visible"] boolValue]) active = i;
-        if (active < 0 || local.count < 2) return;
-        NSInteger target = (active + (backward ? -1 : 1) + local.count) % local.count;
-        dc_request(@[@"space", @"--focus", [local[target][@"index"] stringValue]]);
+        dc_request(@[@"space", @"--focus", backward ? @"local.prev" : @"local.next"]);
     } });
 }
 
@@ -206,28 +160,22 @@ static void dc_space_recent(void)
 
 static void dc_space_number(NSInteger number, BOOL move, BOOL send, BOOL global)
 {
-    CGPoint point = dc_cursor_point();
+    if (number < 1 || number > 99) return;
+    NSString *selector = [NSString stringWithFormat:@"%@:%ld", global ? @"global" : @"local", (long)number];
     uint64_t gen = atomic_fetch_add_explicit(&dc_space_gen, 1, memory_order_relaxed) + 1;
     bool pure_focus = !move && !send;
     dispatch_async(dc_queue, ^{ @autoreleasepool {
         if (pure_focus && gen != atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) return;
-        NSArray *spaces = dc_request(@[@"query", @"--spaces"]);
-        NSArray *targets = global ? dc_regular_spaces(spaces)
-                                  : dc_local_spaces(spaces, dc_cursor_display_at(point));
-        if (pure_focus && gen != atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) return;
-        if (number < 1 || number > (NSInteger)targets.count) return;
-        // Caps+1..9 keep local slots; Caps+Option+1..9 jump globally.
-        NSDictionary *target = targets[number - 1];
-        NSString *index = [target[@"index"] stringValue];
+        // Caps+1..9 keep local slots; Caps+Option+1..9 jump globally via single IPC.
         if (move) {
-            dc_request(@[@"window", @"--space", index]);
+            dc_request(@[@"window", @"--space", selector]);
 #ifndef TESTS
             if (!send) usleep(35000);
 #endif
         }
         if (!send) {
             if (move || gen == atomic_load_explicit(&dc_space_gen, memory_order_relaxed)) {
-                dc_request(@[@"space", @"--focus", index]);
+                dc_request(@[@"space", @"--focus", selector]);
             }
         }
     } });
@@ -371,6 +319,48 @@ static BOOL dc_key_action(CGKeyCode key, CGEventFlags flags)
     if(key==11 && control) { dc_launch_action(@"wallpaper-next");return YES; }
     if(key==40) { dc_launch_action(@"cheatsheet");return YES; }
     if(key==3) { dc_command(@[@"window",@"--toggle",@"zoom-fullscreen"]);return YES; }
+    if(key==1 && !option && !control && !(flags & kCGEventFlagMaskCommand)) {
+        if(!shift) {
+            dc_command(@[@"window",@"--toggle",@"quick"]);
+        } else {
+            dispatch_async(dc_queue, ^{ @autoreleasepool {
+                NSDictionary *win = dc_request(@[@"query", @"--windows", @"--window"]);
+                if (![win isKindOfClass:[NSDictionary class]]) return;
+                id wid_val = win[@"id"];
+                NSString *wid = [wid_val respondsToSelector:@selector(stringValue)] ? [wid_val stringValue]
+                              : ([wid_val isKindOfClass:[NSString class]] ? wid_val : nil);
+                if (!wid.length) return;
+                NSString *pad = win[@"scratchpad"];
+                if ([pad isKindOfClass:[NSString class]] && [pad isEqualToString:@"quick"]) {
+                    dc_request(@[@"window", wid, @"--scratchpad"]);
+                    return;
+                }
+                int status = dc_request_status(@[@"window", wid, @"--scratchpad", @"quick"], NULL);
+                if (status != 0) {
+                    id all = dc_request(@[@"query", @"--windows"]);
+                    if ([all isKindOfClass:[NSArray class]]) {
+                        for (NSDictionary *other in (NSArray *)all) {
+                            if (![other isKindOfClass:[NSDictionary class]]) continue;
+                            id opad = other[@"scratchpad"];
+                            if ([opad isKindOfClass:[NSString class]] && [(NSString *)opad isEqualToString:@"quick"]) {
+                                id owid_val = other[@"id"];
+                                NSString *oldWid = [owid_val respondsToSelector:@selector(stringValue)] ? [owid_val stringValue]
+                                                 : ([owid_val isKindOfClass:[NSString class]] ? owid_val : nil);
+                                if (oldWid.length) {
+                                    dc_request(@[@"window", oldWid, @"--scratchpad"]);
+                                }
+                            }
+                        }
+                    }
+                    status = dc_request_status(@[@"window", wid, @"--scratchpad", @"quick"], NULL);
+                }
+                if (status == 0) {
+                    dc_request(@[@"window", wid, @"--grid", @"8:8:1:1:6:6"]);
+                }
+            } });
+        }
+        return YES;
+    }
     if(key==13) { dc_command(@[@"window",@"--close"]);return YES; }
     if(key==49) { dc_command(@[@"window",@"--toggle",@"float"]);return YES; }
     if(key==11) { dc_command(@[@"space",@"--balance"]);return YES; }

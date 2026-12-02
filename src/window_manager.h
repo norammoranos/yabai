@@ -202,6 +202,14 @@ void window_manager_toggle_window_windowed_fullscreen(struct window *window);
 void window_manager_toggle_window_native_fullscreen(struct window *window);
 void window_manager_toggle_window_expose(struct window *window);
 void window_manager_toggle_window_pip(struct space_manager *sm, struct window *window);
+enum scratchpad_sip_action
+{
+    SCRATCHPAD_SIP_HIDE,
+    SCRATCHPAD_SIP_SHOW_HERE,
+    SCRATCHPAD_SIP_MOVE_AND_SHOW,
+};
+
+enum scratchpad_sip_action window_manager_scratchpad_sip_action(bool visible_space, bool is_minimized, int forced_mode);
 bool window_manager_toggle_scratchpad_window_by_label(struct window_manager *wm, char *label);
 bool window_manager_toggle_scratchpad_window(struct window_manager *wm, struct window *window, int forced_mode);
 bool window_manager_set_scratchpad_for_window(struct window_manager *wm, struct window *window, char *label);

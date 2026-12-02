@@ -1,4 +1,5 @@
 static int opt_test_fail_mode;
+static NSArray *opt_test_windows_list;
 static int opt_test_hook(NSArray *args, id *json_out)
 {
     [test_desktop_requests addObject:args];
@@ -10,26 +11,25 @@ static int opt_test_hook(NSArray *args, id *json_out)
         if (json_out) *json_out = nil;
         return 1;
     }
+    if (opt_test_fail_mode == 3 && [args isEqual:@[@"window", @"42", @"--scratchpad", @"quick"]]) {
+        if (json_out) *json_out = nil;
+        return 1;
+    }
+    if (opt_test_fail_mode == 3 && [args isEqual:@[@"window", @"19", @"--scratchpad"]]) {
+        opt_test_fail_mode = 0;
+        if (json_out) *json_out = nil;
+        return 0;
+    }
     if ([args isEqual:@[@"query", @"--displays"]]) {
         if (json_out) *json_out = test_desktop_displays;
         return 0;
     }
-    if ([args isEqual:@[@"query", @"--spaces"]]) {
-        static NSArray *opt_spaces;
-        if (!opt_spaces) {
-            opt_spaces = [@[
-                @{@"index": @1, @"display": @1, @"is-native-fullscreen": @NO,  @"is-visible": @YES},
-                @{@"index": @2, @"display": @1, @"is-native-fullscreen": @YES, @"is-visible": @NO},
-                @{@"index": @3, @"display": @1, @"is-native-fullscreen": @NO,  @"is-visible": @NO},
-                @{@"index": @4, @"display": @2, @"is-native-fullscreen": @NO,  @"is-visible": @YES},
-                @{@"index": @5, @"display": @2, @"is-native-fullscreen": @NO,  @"is-visible": @NO},
-            ] retain];
-        }
-        if (json_out) *json_out = opt_spaces;
-        return 0;
-    }
     if ([args isEqual:@[@"query", @"--windows", @"--window"]]) {
         if (json_out) *json_out = test_desktop_window;
+        return 0;
+    }
+    if ([args isEqual:@[@"query", @"--windows"]]) {
+        if (json_out) *json_out = opt_test_windows_list;
         return 0;
     }
     if (json_out) *json_out = nil;
@@ -123,22 +123,52 @@ TEST_FUNC(desktop_controls_omarchy_ergonomics_and_filters, {
     TEST_CHECK(([test_desktop_requests containsObject:@[@"window", @"--display", @"east"]]), true);
     TEST_CHECK(([test_desktop_requests containsObject:@[@"display", @"--focus", @"east"]]), true);
 
-    // 3. Caps+Option+1..9 global desktop jump (skips fullscreen index 2 -> hits index 4 for slot 3).
+    // 3. Single-IPC space selectors (ZERO query --spaces / query --displays round-trips).
     [test_desktop_requests removeAllObjects];
     opt_test_fail_mode = 0;
-    opt_press_key(20, kCGEventFlagMaskAlternate, false); // key 20 = '3'
-    TEST_CHECK(([test_desktop_requests containsObject:@[@"space", @"--focus", @"4"]]), true);
+    opt_press_key(20, kCGEventFlagMaskAlternate, false); // key 20 = '3' -> global:3
+    TEST_CHECK((int)test_desktop_requests.count, 1);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"space", @"--focus", @"global:3"]]), true);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"query", @"--spaces"]]), false);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"query", @"--displays"]]), false);
 
-    // Caps+2 remains local slot (display 1 slot 2 -> index 3, skipping fullscreen index 2).
+    // Caps+2 uses local:2 single IPC.
     [test_desktop_requests removeAllObjects];
     opt_press_key(19, 0, false); // key 19 = '2'
-    TEST_CHECK(([test_desktop_requests containsObject:@[@"space", @"--focus", @"3"]]), true);
+    TEST_CHECK((int)test_desktop_requests.count, 1);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"space", @"--focus", @"local:2"]]), true);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"query", @"--spaces"]]), false);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"query", @"--displays"]]), false);
+
+    // Caps+Shift+2 moves window to local:2 and follows with space --focus local:2.
+    [test_desktop_requests removeAllObjects];
+    opt_press_key(19, kCGEventFlagMaskShift, false);
+    TEST_CHECK((int)test_desktop_requests.count, 2);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"window", @"--space", @"local:2"]]), true);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"space", @"--focus", @"local:2"]]), true);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"query", @"--spaces"]]), false);
 
     // Caps+Shift+Option+2 remains silent local send (no space --focus).
     [test_desktop_requests removeAllObjects];
     opt_press_key(19, kCGEventFlagMaskShift | kCGEventFlagMaskAlternate, false);
-    TEST_CHECK(([test_desktop_requests containsObject:@[@"window", @"--space", @"3"]]), true);
-    TEST_CHECK(([test_desktop_requests containsObject:@[@"space", @"--focus", @"3"]]), false);
+    TEST_CHECK((int)test_desktop_requests.count, 1);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"window", @"--space", @"local:2"]]), true);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"space", @"--focus", @"local:2"]]), false);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"query", @"--spaces"]]), false);
+
+    // Caps+Tab / Caps+Shift+Tab use local.next / local.prev single IPC.
+    [test_desktop_requests removeAllObjects];
+    opt_press_key(48, 0, false);
+    TEST_CHECK((int)test_desktop_requests.count, 1);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"space", @"--focus", @"local.next"]]), true);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"query", @"--spaces"]]), false);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"query", @"--displays"]]), false);
+
+    [test_desktop_requests removeAllObjects];
+    opt_press_key(48, kCGEventFlagMaskShift, false);
+    TEST_CHECK((int)test_desktop_requests.count, 1);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"space", @"--focus", @"local.prev"]]), true);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"query", @"--spaces"]]), false);
 
     // 4. Caps+` (keycode 50, unmodified) jumps to recent space; modified does not.
     [test_desktop_requests removeAllObjects];
@@ -160,8 +190,9 @@ TEST_FUNC(desktop_controls_omarchy_ergonomics_and_filters, {
     TEST_CHECK(dc_keyboard(NULL, kCGEventKeyDown, d1, NULL) == NULL, true);
     TEST_CHECK(dc_keyboard(NULL, kCGEventKeyDown, r1, NULL) == NULL, true);
     int focus_count = 0;
-    for (NSArray *req in test_desktop_requests) if ([req isEqual:@[@"space", @"--focus", @"1"]]) ++focus_count;
+    for (NSArray *req in test_desktop_requests) if ([req isEqual:@[@"space", @"--focus", @"local:1"]]) ++focus_count;
     TEST_CHECK(focus_count, 1);
+    TEST_CHECK((int)test_desktop_requests.count, 1);
     CFRelease(d1); CFRelease(r1);
 
     [test_desktop_requests removeAllObjects];
@@ -539,4 +570,256 @@ TEST_FUNC(dock_follow_magnification_hit_rects, {
 
     CGRect right = dock_follow_expanded_dock_rect(CGRectMake(1880, 100, 40, 800), DOCK_ORIENTATION_RIGHT);
     TEST_CHECK(CGRectEqualToRect(right, CGRectMake(1832, 76, 96, 848)), true);
+})
+
+static bool opt_parse_space_sel_case(const char *arg, bool optional, bool with_rsp, struct selector *out, char **err_out)
+{
+    char buf[128] = {0};
+    size_t len = strlen(arg);
+    if (len + 2 >= sizeof(buf)) return false;
+    memcpy(buf, arg, len + 1);
+    char *cursor = buf;
+    char *err = NULL;
+    size_t err_size = 0;
+    FILE *rsp = with_rsp ? open_memstream(&err, &err_size) : NULL;
+    *out = parse_space_selector(rsp, &cursor, 999, optional);
+    if (rsp) fclose(rsp);
+    if (err_out) *err_out = err;
+    else free(err);
+    return err_size > 0;
+}
+
+TEST_FUNC(space_selector_regular_slot_and_step, {
+    uint64_t sids[] = { 10, 20, 30, 40 };
+    bool fs[] = { false, true, false, false };
+
+    // Slot selection skips fullscreen spaces and handles bounds cleanly.
+    TEST_CHECK(space_manager_select_regular_slot(sids, fs, 4, 1) == 10, true);
+    TEST_CHECK(space_manager_select_regular_slot(sids, fs, 4, 2) == 30, true);
+    TEST_CHECK(space_manager_select_regular_slot(sids, fs, 4, 3) == 40, true);
+    TEST_CHECK(space_manager_select_regular_slot(sids, fs, 4, 4) == 0, true);
+    TEST_CHECK(space_manager_select_regular_slot(sids, fs, 4, 0) == 0, true);
+    TEST_CHECK(space_manager_select_regular_slot(sids, fs, 4, -1) == 0, true);
+    TEST_CHECK(space_manager_select_regular_slot(NULL, fs, 4, 1) == 0, true);
+    TEST_CHECK(space_manager_select_regular_slot(sids, fs, 0, 1) == 0, true);
+
+    bool all_fs[] = { true, true };
+    TEST_CHECK(space_manager_select_regular_slot(sids, all_fs, 2, 1) == 0, true);
+
+    // Step selection wraps around regular spaces and skips fullscreen spaces.
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 4, 10, false) == 30, true);
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 4, 10, true) == 40, true);
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 4, 30, false) == 40, true);
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 4, 30, true) == 10, true);
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 4, 40, false) == 10, true);
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 4, 40, true) == 30, true);
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 4, 20, false) == 0, true);
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 4, 999, false) == 0, true);
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 2, 10, false) == 0, true); // < 2 regular spaces
+    TEST_CHECK(space_manager_select_regular_step(sids, fs, 1, 10, false) == 0, true);
+
+    // parse_space_selector fails closed (did_parse == true && sid == 0) on malformed local/global selectors
+    // under both optional=true (rsp=NULL, e.g. handle_domain_space) and optional=false (daemon_fail).
+    const char *malformed[] = { "local:0", "local:abc", "local:2x", "global:-1", "local:", "global:0", "local:100", "global:1a" };
+    for (int i = 0; i < array_count(malformed); ++i) {
+        struct selector sel_opt = {0};
+        TEST_CHECK(opt_parse_space_sel_case(malformed[i], true, false, &sel_opt, NULL), false);
+        TEST_CHECK(sel_opt.did_parse, true);
+        TEST_CHECK(sel_opt.sid == 0, true);
+
+        struct selector sel = {0};
+        char *err = NULL;
+        bool has_err = opt_parse_space_sel_case(malformed[i], false, true, &sel, &err);
+        TEST_CHECK(sel.did_parse, true);
+        TEST_CHECK(sel.sid == 0, true);
+        TEST_CHECK(has_err, true);
+        TEST_CHECK(err && strstr(err, "not a valid option for SPACE_SEL") != NULL, true);
+        free(err);
+    }
+
+    // Non-selector command tokens under optional=true still yield did_parse=false for command dispatch.
+    struct selector cmd_sel = {0};
+    TEST_CHECK(opt_parse_space_sel_case("--destroy", true, false, &cmd_sel, NULL), false);
+    TEST_CHECK(cmd_sel.did_parse, false);
+
+    // Valid syntax with no backing spaces reports a clear daemon_fail error.
+    int saved_conn = g_connection;
+    g_connection = 0;
+    const char *missing[] = { "local:1", "global:1", "local.next", "local.prev" };
+    for (int i = 0; i < array_count(missing); ++i) {
+        struct selector sel = {0};
+        char *err = NULL;
+        bool has_err = opt_parse_space_sel_case(missing[i], false, true, &sel, &err);
+        TEST_CHECK(sel.did_parse, true);
+        TEST_CHECK(sel.sid == 0, true);
+        TEST_CHECK(has_err, true);
+        TEST_CHECK(err && strstr(err, "could not locate") != NULL, true);
+        free(err);
+    }
+    g_connection = saved_conn;
+})
+
+TEST_FUNC(dock_follow_async_dispatch_guards, {
+    char saved_controls[64] = {0};
+    char saved_follow[64] = {0};
+    const char *env_controls = getenv("YABAI_DESKTOP_CONTROLS");
+    const char *env_follow = getenv("YABAI_DESKTOP_DOCK_FOLLOW");
+    bool had_controls = env_controls != NULL;
+    bool had_follow = env_follow != NULL;
+    if (had_controls) snprintf(saved_controls, sizeof(saved_controls), "%s", env_controls);
+    if (had_follow) snprintf(saved_follow, sizeof(saved_follow), "%s", env_follow);
+
+    bool saved_inline = test_dispatch_inline;
+    int saved_dispatches = test_dispatches;
+
+    setenv("YABAI_DESKTOP_CONTROLS", "1", 1);
+    setenv("YABAI_DESKTOP_DOCK_FOLLOW", "1", 1);
+
+    test_dispatch_inline = true;
+    dock_follow_mouse_reset();
+    test_dispatch_inline = false;
+
+    int before = test_dispatches;
+    CGEventRef up_event = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, CGPointMake(100, 100), kCGMouseButtonLeft);
+    CGEventRef down_mod = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, CGPointMake(100, 100), kCGMouseButtonLeft);
+    CGEventSetFlags(down_mod, kCGEventFlagMaskShift);
+    CGEventRef down_out = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, CGPointMake(-99999, -99999), kCGMouseButtonLeft);
+
+    // 1. mouse_up with no prior in-dock mouse_down dispatches 0 blocks.
+    dock_follow_mouse_up(CGPointMake(100, 100), up_event);
+    TEST_CHECK(test_dispatches, before);
+
+    // 2. Modified mouse_down and out-of-dock mouse_down dispatch 0 blocks and keep g_dock_down_dispatched false.
+    dock_follow_mouse_down(CGPointMake(100, 100), down_mod);
+    TEST_CHECK(test_dispatches, before);
+    TEST_CHECK(atomic_load_explicit(&g_dock_down_dispatched, memory_order_acquire), false);
+    dock_follow_mouse_up(CGPointMake(100, 100), up_event);
+    TEST_CHECK(test_dispatches, before);
+
+    dock_follow_mouse_down(CGPointMake(-99999, -99999), down_out);
+    TEST_CHECK(test_dispatches, before);
+    TEST_CHECK(atomic_load_explicit(&g_dock_down_dispatched, memory_order_acquire), false);
+    dock_follow_mouse_up(CGPointMake(-99999, -99999), up_event);
+    TEST_CHECK(test_dispatches, before);
+
+    // 3. Stale generation check behaves cleanly when reset/superseded.
+    TEST_CHECK(dock_follow_click_gen_is_current(0), false);
+    uint64_t gen1 = atomic_fetch_add_explicit(&g_dock_click_gen, 1, memory_order_acq_rel) + 1;
+    TEST_CHECK(dock_follow_click_gen_is_current(gen1), true);
+    atomic_store_explicit(&g_dock_down_dispatched, true, memory_order_release);
+    dock_follow_mouse_reset();
+    TEST_CHECK(dock_follow_click_gen_is_current(gen1), false);
+    TEST_CHECK(atomic_load_explicit(&g_dock_down_dispatched, memory_order_acquire), false);
+    TEST_CHECK(test_dispatches, before + 1);
+    dock_follow_mouse_reset();
+    TEST_CHECK(test_dispatches, before + 1);
+
+    // 4. Atomic pending pid/deadline cross-thread fields behave cleanly.
+    atomic_store_explicit(&g_dock_pending_pid, (pid_t)4321, memory_order_release);
+    atomic_store_explicit(&g_dock_pending_until_ns, 999999ULL, memory_order_release);
+    TEST_CHECK((int)atomic_load_explicit(&g_dock_pending_pid, memory_order_acquire), 4321);
+    TEST_CHECK(atomic_load_explicit(&g_dock_pending_until_ns, memory_order_acquire) == 999999ULL, true);
+    atomic_store_explicit(&g_dock_pending_pid, 0, memory_order_release);
+    atomic_store_explicit(&g_dock_pending_until_ns, 0, memory_order_release);
+
+    CFRelease(up_event);
+    CFRelease(down_mod);
+    CFRelease(down_out);
+
+    test_dispatch_inline = true;
+    dock_follow_mouse_reset();
+    test_dispatch_inline = saved_inline;
+    test_dispatches = saved_dispatches;
+    if (had_controls) setenv("YABAI_DESKTOP_CONTROLS", saved_controls, 1); else unsetenv("YABAI_DESKTOP_CONTROLS");
+    if (had_follow) setenv("YABAI_DESKTOP_DOCK_FOLLOW", saved_follow, 1); else unsetenv("YABAI_DESKTOP_DOCK_FOLLOW");
+})
+
+TEST_FUNC(scratchpad_sip_action_and_keys, {
+    // 1. Pure SIP scratchpad state transitions (forced modes 1/2/3 and auto mode 0).
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(false, false, 1), (int)SCRATCHPAD_SIP_HIDE);
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(true,  true,  1), (int)SCRATCHPAD_SIP_HIDE);
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(false, false, 2), (int)SCRATCHPAD_SIP_SHOW_HERE);
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(true,  false, 2), (int)SCRATCHPAD_SIP_SHOW_HERE);
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(true,  false, 3), (int)SCRATCHPAD_SIP_MOVE_AND_SHOW);
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(true,  true,  3), (int)SCRATCHPAD_SIP_MOVE_AND_SHOW);
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(true,  false, 0), (int)SCRATCHPAD_SIP_HIDE);
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(true,  true,  0), (int)SCRATCHPAD_SIP_SHOW_HERE);
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(false, false, 0), (int)SCRATCHPAD_SIP_MOVE_AND_SHOW);
+    TEST_CHECK((int)window_manager_scratchpad_sip_action(false, true,  0), (int)SCRATCHPAD_SIP_MOVE_AND_SHOW);
+
+    input_test_begin();
+    test_desktop_request_hook = opt_test_hook;
+    opt_test_fail_mode = 0;
+
+    // 2. Caps+S toggles "quick"; Caps+Option/Control/Command+S are ignored.
+    opt_press_key(1, 0, false);
+    TEST_CHECK((int)test_desktop_requests.count, 1);
+    TEST_CHECK(([test_desktop_requests containsObject:@[@"window", @"--toggle", @"quick"]]), true);
+
+    [test_desktop_requests removeAllObjects];
+    opt_press_key(1, kCGEventFlagMaskAlternate, false);
+    opt_press_key(1, kCGEventFlagMaskControl, false);
+    opt_press_key(1, kCGEventFlagMaskCommand, false);
+    TEST_CHECK((int)test_desktop_requests.count, 0);
+
+    // 3. Caps+Shift+S unpins when already pinned as "quick".
+    [test_desktop_requests removeAllObjects];
+    test_desktop_window = @{@"id": @42, @"scratchpad": @"quick"};
+    opt_press_key(1, kCGEventFlagMaskShift, false);
+    TEST_CHECK((int)test_desktop_requests.count, 2);
+    TEST_CHECK(([test_desktop_requests[0] isEqual:@[@"query", @"--windows", @"--window"]]), true);
+    TEST_CHECK(([test_desktop_requests[1] isEqual:@[@"window", @"42", @"--scratchpad"]]), true);
+
+    // 4. Caps+Shift+S pins as "quick" and applies centered 8:8:1:1:6:6 grid.
+    [test_desktop_requests removeAllObjects];
+    test_desktop_window = @{@"id": @42, @"scratchpad": @""};
+    opt_press_key(1, kCGEventFlagMaskShift, false);
+    TEST_CHECK((int)test_desktop_requests.count, 3);
+    TEST_CHECK(([test_desktop_requests[0] isEqual:@[@"query", @"--windows", @"--window"]]), true);
+    TEST_CHECK(([test_desktop_requests[1] isEqual:@[@"window", @"42", @"--scratchpad", @"quick"]]), true);
+    TEST_CHECK(([test_desktop_requests[2] isEqual:@[@"window", @"42", @"--grid", @"8:8:1:1:6:6"]]), true);
+
+    // 5. Caps+Shift+S reassigns "quick" when another window (@19) currently owns it.
+    [test_desktop_requests removeAllObjects];
+    opt_test_fail_mode = 3;
+    test_desktop_window = @{@"id": @42, @"scratchpad": @""};
+    opt_test_windows_list = @[@{@"id": @19, @"scratchpad": @"quick"}, @{@"id": @42, @"scratchpad": @""}];
+    opt_press_key(1, kCGEventFlagMaskShift, false);
+    TEST_CHECK((int)test_desktop_requests.count, 6);
+    TEST_CHECK(([test_desktop_requests[0] isEqual:@[@"query", @"--windows", @"--window"]]), true);
+    TEST_CHECK(([test_desktop_requests[1] isEqual:@[@"window", @"42", @"--scratchpad", @"quick"]]), true);
+    TEST_CHECK(([test_desktop_requests[2] isEqual:@[@"query", @"--windows"]]), true);
+    TEST_CHECK(([test_desktop_requests[3] isEqual:@[@"window", @"19", @"--scratchpad"]]), true);
+    TEST_CHECK(([test_desktop_requests[4] isEqual:@[@"window", @"42", @"--scratchpad", @"quick"]]), true);
+    TEST_CHECK(([test_desktop_requests[5] isEqual:@[@"window", @"42", @"--grid", @"8:8:1:1:6:6"]]), true);
+
+    // 6. Caps+Shift+S with no focused window exits cleanly.
+    [test_desktop_requests removeAllObjects];
+    test_desktop_window = nil;
+    opt_press_key(1, kCGEventFlagMaskShift, false);
+    TEST_CHECK((int)test_desktop_requests.count, 1);
+
+    // 7. Autorepeat blocks repeated Caps+S and Caps+Shift+S invocations.
+    [test_desktop_requests removeAllObjects];
+    CGEventRef caps_down = input_key(kCGEventKeyDown, 79);
+    CGEventRef caps_up = input_key(kCGEventKeyUp, 79);
+    CGEventRef s_down = input_key(kCGEventKeyDown, 1);
+    CGEventRef s_rep = input_key(kCGEventKeyDown, 1);
+    CGEventRef s_up = input_key(kCGEventKeyUp, 1);
+    CGEventSetIntegerValueField(s_rep, kCGKeyboardEventAutorepeat, 1);
+    dc_keyboard(NULL, kCGEventKeyDown, caps_down, NULL);
+    TEST_CHECK(dc_keyboard(NULL, kCGEventKeyDown, s_down, NULL) == NULL, true);
+    TEST_CHECK(dc_keyboard(NULL, kCGEventKeyDown, s_rep, NULL) == NULL, true);
+    TEST_CHECK(dc_keyboard(NULL, kCGEventKeyUp, s_up, NULL) == NULL, true);
+    TEST_CHECK((int)test_desktop_requests.count, 1);
+    TEST_CHECK(([test_desktop_requests[0] isEqual:@[@"window", @"--toggle", @"quick"]]), true);
+    CGEventSetType(caps_up, kCGEventKeyUp);
+    dc_keyboard(NULL, kCGEventKeyUp, caps_up, NULL);
+    CFRelease(caps_down); CFRelease(caps_up); CFRelease(s_down); CFRelease(s_rep); CFRelease(s_up);
+
+    opt_test_windows_list = nil;
+    test_desktop_window = nil;
+    opt_test_fail_mode = 0;
+    test_desktop_request_hook = NULL;
+    test_dispatch_inline = false;
 })

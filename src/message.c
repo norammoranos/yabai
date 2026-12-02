@@ -248,6 +248,10 @@ extern bool g_verbose;
 #define ARGUMENT_COMMON_SEL_MOUSE        "mouse"
 #define ARGUMENT_COMMON_SEL_STACK        "stack"
 #define ARGUMENT_COMMON_SEL_STACK_PREFIX "stack."
+#define ARGUMENT_COMMON_SEL_LOCAL_NEXT   "local.next"
+#define ARGUMENT_COMMON_SEL_LOCAL_PREV   "local.prev"
+#define ARGUMENT_COMMON_SEL_LOCAL_PREFIX "local:"
+#define ARGUMENT_COMMON_SEL_GLOBAL_PREFIX "global:"
 #define ARGUMENT_COMMON_VAL_AXIS_X       "x-axis"
 #define ARGUMENT_COMMON_VAL_AXIS_Y       "y-axis"
 /* ----------------------------------------------------------------------------- */
@@ -534,7 +538,9 @@ static char *reserved_space_identifiers[] =
     ARGUMENT_COMMON_SEL_FIRST,
     ARGUMENT_COMMON_SEL_LAST,
     ARGUMENT_COMMON_SEL_RECENT,
-    ARGUMENT_COMMON_SEL_MOUSE
+    ARGUMENT_COMMON_SEL_MOUSE,
+    ARGUMENT_COMMON_SEL_LOCAL_NEXT,
+    ARGUMENT_COMMON_SEL_LOCAL_PREV
 };
 
 static char *reserved_window_identifiers[] =
@@ -582,6 +588,10 @@ static bool parse_label(FILE *rsp, struct token token, enum label_type type, cha
                 daemon_fail(rsp, "'%.*s' is a reserved keyword and cannot be used as a label.\n", token.length, token.text);
                 return false;
             }
+        }
+        if (token_prefix(token, ARGUMENT_COMMON_SEL_LOCAL_PREFIX) || token_prefix(token, ARGUMENT_COMMON_SEL_GLOBAL_PREFIX)) {
+            daemon_fail(rsp, "'%.*s' is a reserved keyword and cannot be used as a label.\n", token.length, token.text);
+            return false;
         }
     } break;
     case LABEL_WINDOW: {
@@ -788,6 +798,28 @@ static struct selector parse_display_selector(FILE *rsp, char **message, uint32_
     return result;
 }
 
+static bool parse_space_slot(struct token token, const char *prefix, int *slot_out)
+{
+    size_t prefix_len = strlen(prefix);
+    if (token.length <= (int)prefix_len) return false;
+    if (strncmp(token.text, prefix, prefix_len) != 0) return false;
+
+    const char *digits = token.text + prefix_len;
+    int len = token.length - (int)prefix_len;
+    if (len < 1 || len > 2) return false;
+
+    int slot = 0;
+    for (int i = 0; i < len; ++i) {
+        char c = digits[i];
+        if (c < '0' || c > '9') return false;
+        slot = slot * 10 + (c - '0');
+    }
+
+    if (slot < 1 || slot > 99) return false;
+    *slot_out = slot;
+    return true;
+}
+
 static struct selector parse_space_selector(FILE *rsp, char **message, uint64_t acting_sid, bool optional)
 {
     TIME_FUNCTION;
@@ -847,6 +879,44 @@ static struct selector parse_space_selector(FILE *rsp, char **message, uint64_t 
                 result.sid = sid;
             } else {
                 daemon_fail(rsp, "could not locate space containing cursor.\n");
+            }
+        } else if (token_equals(result.token, ARGUMENT_COMMON_SEL_LOCAL_NEXT)) {
+            uint64_t sid = space_manager_cursor_local_step(false);
+            if (sid) {
+                result.sid = sid;
+            } else {
+                daemon_fail(rsp, "could not locate the next local regular space.\n");
+            }
+        } else if (token_equals(result.token, ARGUMENT_COMMON_SEL_LOCAL_PREV)) {
+            uint64_t sid = space_manager_cursor_local_step(true);
+            if (sid) {
+                result.sid = sid;
+            } else {
+                daemon_fail(rsp, "could not locate the previous local regular space.\n");
+            }
+        } else if (token_prefix(result.token, ARGUMENT_COMMON_SEL_LOCAL_PREFIX)) {
+            int slot = 0;
+            if (parse_space_slot(result.token, ARGUMENT_COMMON_SEL_LOCAL_PREFIX, &slot)) {
+                uint64_t sid = space_manager_cursor_local_space(slot);
+                if (sid) {
+                    result.sid = sid;
+                } else {
+                    daemon_fail(rsp, "could not locate local regular space '%d'.\n", slot);
+                }
+            } else {
+                daemon_fail(rsp, "value '%.*s' is not a valid option for SPACE_SEL\n", result.token.length, result.token.text);
+            }
+        } else if (token_prefix(result.token, ARGUMENT_COMMON_SEL_GLOBAL_PREFIX)) {
+            int slot = 0;
+            if (parse_space_slot(result.token, ARGUMENT_COMMON_SEL_GLOBAL_PREFIX, &slot)) {
+                uint64_t sid = space_manager_global_regular_space(slot);
+                if (sid) {
+                    result.sid = sid;
+                } else {
+                    daemon_fail(rsp, "could not locate global regular space '%d'.\n", slot);
+                }
+            } else {
+                daemon_fail(rsp, "value '%.*s' is not a valid option for SPACE_SEL\n", result.token.length, result.token.text);
             }
         } else {
             struct space_label *space_label = space_manager_get_space_for_label(&g_space_manager, value.string_value);

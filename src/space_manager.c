@@ -662,6 +662,110 @@ uint64_t space_manager_active_space(void)
     return display_space_id(did);
 }
 
+uint64_t space_manager_select_regular_slot(const uint64_t *space_list, const bool *is_fullscreen, int count, int slot_1based)
+{
+    if (!space_list || count <= 0 || slot_1based < 1) return 0;
+
+    int regular_idx = 0;
+    for (int i = 0; i < count; ++i) {
+        if (is_fullscreen && is_fullscreen[i]) continue;
+        if (++regular_idx == slot_1based) return space_list[i];
+    }
+
+    return 0;
+}
+
+uint64_t space_manager_select_regular_step(const uint64_t *space_list, const bool *is_fullscreen, int count, uint64_t visible_sid, bool backward)
+{
+    if (!space_list || count < 2 || !visible_sid) return 0;
+
+    int regular_count = 0;
+    int active_idx = -1;
+    for (int i = 0; i < count; ++i) {
+        if (is_fullscreen && is_fullscreen[i]) continue;
+        if (space_list[i] == visible_sid) active_idx = regular_count;
+        ++regular_count;
+    }
+
+    if (active_idx < 0 || regular_count < 2) return 0;
+    int target_idx = (active_idx + (backward ? -1 : 1) + regular_count) % regular_count;
+    return space_manager_select_regular_slot(space_list, is_fullscreen, count, target_idx + 1);
+}
+
+uint64_t space_manager_cursor_local_space(int slot_1based)
+{
+    if (slot_1based < 1) return 0;
+
+    uint32_t did = display_manager_cursor_display_id();
+    if (!did) did = display_manager_active_display_id();
+    if (!did) return 0;
+
+    int count = 0;
+    uint64_t *space_list = display_space_list(did, &count);
+    if (!space_list || count <= 0) return 0;
+
+    bool *is_fullscreen = ts_alloc_list(bool, count);
+    for (int i = 0; i < count; ++i) {
+        is_fullscreen[i] = space_is_fullscreen(space_list[i]);
+    }
+
+    return space_manager_select_regular_slot(space_list, is_fullscreen, count, slot_1based);
+}
+
+uint64_t space_manager_global_regular_space(int slot_1based)
+{
+    if (slot_1based < 1 || !g_connection) return 0;
+
+    CFArrayRef display_spaces_ref = SLSCopyManagedDisplaySpaces(g_connection);
+    if (!display_spaces_ref) return 0;
+
+    uint64_t result = 0;
+    int regular_idx = 0;
+    int display_spaces_count = (int)CFArrayGetCount(display_spaces_ref);
+
+    for (int i = 0; i < display_spaces_count && !result; ++i) {
+        CFDictionaryRef display_ref = CFArrayGetValueAtIndex(display_spaces_ref, i);
+        CFArrayRef spaces_ref = display_ref ? CFDictionaryGetValue(display_ref, CFSTR("Spaces")) : NULL;
+        int spaces_count = spaces_ref ? (int)CFArrayGetCount(spaces_ref) : 0;
+
+        for (int j = 0; j < spaces_count; ++j) {
+            CFDictionaryRef space_ref = CFArrayGetValueAtIndex(spaces_ref, j);
+            CFNumberRef sid_ref = space_ref ? CFDictionaryGetValue(space_ref, CFSTR("id64")) : NULL;
+            uint64_t sid = 0;
+            if (!sid_ref || !CFNumberGetValue(sid_ref, CFNumberGetType(sid_ref), &sid)) continue;
+            if (space_is_fullscreen(sid)) continue;
+            if (++regular_idx == slot_1based) {
+                result = sid;
+                break;
+            }
+        }
+    }
+
+    CFRelease(display_spaces_ref);
+    return result;
+}
+
+uint64_t space_manager_cursor_local_step(bool backward)
+{
+    uint32_t did = display_manager_cursor_display_id();
+    if (!did) did = display_manager_active_display_id();
+    if (!did) return 0;
+
+    uint64_t visible_sid = display_space_id(did);
+    if (!visible_sid) return 0;
+
+    int count = 0;
+    uint64_t *space_list = display_space_list(did, &count);
+    if (!space_list || count < 2) return 0;
+
+    bool *is_fullscreen = ts_alloc_list(bool, count);
+    for (int i = 0; i < count; ++i) {
+        is_fullscreen[i] = space_is_fullscreen(space_list[i]);
+    }
+
+    return space_manager_select_regular_step(space_list, is_fullscreen, count, visible_sid, backward);
+}
+
 void space_manager_move_window_list_to_space(uint64_t sid, uint32_t *window_list, int window_count)
 {
     if (SLSPerformAsynchronousBridgedWindowManagementOperation) {
